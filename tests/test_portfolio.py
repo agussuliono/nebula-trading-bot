@@ -221,7 +221,7 @@ def test_planned_entry_risk_over_limit_blocks_entry():
     assert report["entry_allowed"] is False
 
 
-def test_planned_entry_must_have_stop_below_entry_and_target_above():
+def _flat_planned_data(planned_entry=None, ticker_overrides=None):
     data = _snapshot(bid="100.9")
     data["position_lock"] = None
     data["position_fills"] = []
@@ -231,13 +231,73 @@ def test_planned_entry_must_have_stop_below_entry_and_target_above():
     data["balance"][0]["details"] = [
         {"ccy": "USDT", "eq": "1000", "availBal": "1000", "frozenBal": "0", "liab": "0"}
     ]
-    data["planned_entry"] = {
+    if ticker_overrides:
+        data["tickers"][0].update(ticker_overrides)
+    data["planned_entry"] = planned_entry if planned_entry is not None else {
+        "instrument": "AAA-USDT", "size": "1", "entry_price": "101",
+        "stop_loss": "95", "take_profit": "115",
+    }
+    return data
+
+
+def test_planned_entry_must_have_stop_below_entry_and_target_above():
+    data = _flat_planned_data({
         "instrument": "AAA-USDT", "size": "1", "entry_price": "101",
         "stop_loss": "105", "take_profit": "115",
-    }
+    })
     report = _engine().evaluate(**data, now_ms=NOW)
-    assert any(x.startswith("planned_entry_invalid") for x in report["blockers"])
+    assert "planned_entry_invalid_ordering" in report["blockers"]
+    assert report["planned_entry"] is None
     assert report["entry_allowed"] is False
+
+
+@pytest.mark.parametrize(("planned_entry", "ticker_overrides", "blocker"), [
+    ({"instrument": "AAA", "size": "1", "entry_price": "101",
+      "stop_loss": "95", "take_profit": "115"}, None,
+     "planned_entry_invalid_instrument"),
+    ({"instrument": "AAA-USDT", "size": "NaN", "entry_price": "101",
+      "stop_loss": "95", "take_profit": "115"}, None,
+     "planned_entry_invalid_value"),
+    ({"instrument": "BBB-USDT", "size": "1", "entry_price": "101",
+      "stop_loss": "95", "take_profit": "115"}, None,
+     "planned_entry_ticker_missing"),
+    (None, {"ts": str(NOW - 60_000)}, "planned_entry_ticker_stale_or_invalid"),
+    (None, {"bidPx": "100.6", "askPx": "101"}, "planned_entry_spread_exceeds_limit"),
+    ({"instrument": "AAA-USDT", "size": "1", "entry_price": "100.9",
+      "stop_loss": "95", "take_profit": "115"}, None,
+     "planned_entry_price_outside_ask_slippage_band"),
+    (None, {"askSz": "0.5"}, "planned_entry_exceeds_top_of_book_ask_depth"),
+    (None, {"askPx": "abc"}, "planned_entry_ticker_stale_or_invalid"),
+    (None, {"bidPx": "101.1", "askPx": "101"}, "planned_entry_ticker_stale_or_invalid"),
+    (None, {"askSz": "abc"}, "planned_entry_ticker_stale_or_invalid"),
+    (None, {"ts": "abc"}, "planned_entry_ticker_stale_or_invalid"),
+    ([], None, "planned_entry_invalid_shape"),
+])
+def test_planned_entry_blockers_name_the_specific_revalidation_failure(
+        planned_entry, ticker_overrides, blocker):
+    data = _flat_planned_data(planned_entry, ticker_overrides)
+    report = _engine().evaluate(**data, now_ms=NOW)
+    assert blocker in report["blockers"]
+    assert "planned_entry_invalid:PortfolioError" not in report["blockers"]
+    assert report["planned_entry"] is None
+    assert report["entry_allowed"] is False
+
+
+def test_valid_planned_entry_still_authorizes_unchanged_report():
+    report = _engine().evaluate(**_flat_planned_data(), now_ms=NOW)
+    assert report["blockers"] == []
+    assert report["entry_allowed"] is True
+    assert report["planned_entry"] == {
+        "instrument": "AAA-USDT",
+        "size": "1",
+        "entry_price": "101",
+        "stop_loss": "95",
+        "take_profit": "115",
+        "estimated_entry_fee_and_slippage_quote": "0.202",
+        "estimated_exit_fee_and_slippage_quote": "0.19",
+        "risk_to_stop_quote": "6.392",
+    }
+    assert report["portfolio_risk_to_stop_quote"] == "6.392"
 
 
 def test_withdraw_permission_blocks_entry():

@@ -19,6 +19,14 @@ class PortfolioError(ValueError):
     pass
 
 
+class PlannedEntryError(PortfolioError):
+    """Planned-entry revalidation failure with a log-safe blocker code."""
+
+    def __init__(self, blocker_code: str):
+        super().__init__(blocker_code)
+        self.blocker_code = blocker_code
+
+
 def _d(value, field: str, *, allow_zero=True) -> Decimal:
     try:
         result = Decimal(str(value))
@@ -389,25 +397,33 @@ class PortfolioRiskEngine:
         else:
             try:
                 planned_inst = str(planned_entry.get("instrument") or "")
-                planned_base, planned_quote = planned_inst.split("-", 1)
+                try:
+                    planned_base, planned_quote = planned_inst.split("-", 1)
+                except ValueError as exc:
+                    raise PlannedEntryError("planned_entry_invalid_instrument") from exc
                 entry_px = _d(planned_entry.get("entry_price"), "planned entry price", allow_zero=False)
                 stop_px = _d(planned_entry.get("stop_loss"), "planned stop loss", allow_zero=False)
                 take_px = _d(planned_entry.get("take_profit"), "planned take profit", allow_zero=False)
                 planned_qty = _d(planned_entry.get("size"), "planned entry size", allow_zero=False)
-                if not planned_base or planned_quote != "USDT" or not (stop_px < entry_px < take_px):
-                    raise PortfolioError("Planned entry must be USDT Spot with stop < entry < target")
+                if not planned_base or planned_quote != "USDT":
+                    raise PlannedEntryError("planned_entry_invalid_instrument")
+                if not (stop_px < entry_px < take_px):
+                    raise PlannedEntryError("planned_entry_invalid_ordering")
                 planned_ticker = ticker_map.get(planned_inst)
                 if not planned_ticker:
-                    raise PortfolioError("Planned entry ticker is missing")
-                ask_px = _d(planned_ticker.get("askPx"), "planned entry ask", allow_zero=False)
-                bid_px = _d(planned_ticker.get("bidPx"), "planned entry bid", allow_zero=False)
-                ask_size = _d(planned_ticker.get("askSz"), "planned entry ask size", allow_zero=False)
-                ticker_ts = int(_d(planned_ticker.get("ts"), "planned entry ticker timestamp", allow_zero=False))
+                    raise PlannedEntryError("planned_entry_ticker_missing")
+                try:
+                    ask_px = _d(planned_ticker.get("askPx"), "planned entry ask", allow_zero=False)
+                    bid_px = _d(planned_ticker.get("bidPx"), "planned entry bid", allow_zero=False)
+                    ask_size = _d(planned_ticker.get("askSz"), "planned entry ask size", allow_zero=False)
+                    ticker_ts = int(_d(planned_ticker.get("ts"), "planned entry ticker timestamp", allow_zero=False))
+                except PortfolioError as exc:
+                    raise PlannedEntryError("planned_entry_ticker_stale_or_invalid") from exc
                 if ask_px < bid_px or not _snapshot_fresh(now_ms, ticker_ts, self.policy.max_snapshot_age_ms):
-                    raise PortfolioError("Planned entry ticker is stale or invalid")
+                    raise PlannedEntryError("planned_entry_ticker_stale_or_invalid")
                 spread_pct = (ask_px - bid_px) / bid_px * Decimal("100")
                 if spread_pct > self.policy.max_spread_pct:
-                    raise PortfolioError("Planned entry spread exceeds the current portfolio limit")
+                    raise PlannedEntryError("planned_entry_spread_exceeds_limit")
                 # The candidate price was built from an earlier public ticker.
                 # Bound its drift against the latest ask so an old limit price
                 # cannot authorize an entry after the market has moved materially.
@@ -415,9 +431,9 @@ class PortfolioRiskEngine:
                     Decimal("1") + self.policy.slippage_bps / Decimal("10000")
                 )
                 if entry_px < ask_px or entry_px > max_acceptable_buy_price:
-                    raise PortfolioError("Planned entry price is outside the current ask/slippage band")
+                    raise PlannedEntryError("planned_entry_price_outside_ask_slippage_band")
                 if ask_size < planned_qty:
-                    raise PortfolioError("Planned entry exceeds top-of-book ask depth")
+                    raise PlannedEntryError("planned_entry_exceeds_top_of_book_ask_depth")
                 entry_value = planned_qty * entry_px
                 if self.policy.max_position_notional_quote > 0 and entry_value > self.policy.max_position_notional_quote:
                     blockers.append("planned_position_notional_exceeds_limit")
@@ -432,8 +448,14 @@ class PortfolioRiskEngine:
                                   "take_profit": str(take_px), "estimated_entry_fee_and_slippage_quote": str(entry_cost),
                                   "estimated_exit_fee_and_slippage_quote": str(exit_cost),
                                   "risk_to_stop_quote": str(planned_risk)}
-            except (AttributeError, ValueError, InvalidOperation) as exc:
-                blockers.append("planned_entry_invalid:" + type(exc).__name__)
+            except PlannedEntryError as exc:
+                blockers.append(exc.blocker_code)
+            except PortfolioError:
+                blockers.append("planned_entry_invalid_value")
+            except (AttributeError, TypeError):
+                blockers.append("planned_entry_invalid_shape")
+            except (ValueError, InvalidOperation):
+                blockers.append("planned_entry_invalid_value")
         # Account equity delta already includes realized trades, fees, and marked inventory.
         # It is authoritative when present; never add the trade ledger a second time.
         combined_daily = (daily_account if daily_account is not None else

@@ -184,7 +184,10 @@ def test_candidate_preflight_rejects_price_that_moved_beyond_slippage_budget(tmp
     result = preflight.evaluate(candidate())
 
     assert result["status"] == "rejected"
-    assert "planned_entry_invalid" in result["reason"].lower()
+    assert result["entry_allowed"] is False
+    assert result["authorization"] == "not_approved"
+    assert "planned_entry_price_outside_ask_slippage_band" in result["reason"]
+    assert "planned_entry_invalid:PortfolioError" not in result["reason"]
     assert "tickers" in client.read_calls
 
 
@@ -300,7 +303,10 @@ def test_candidate_preflight_rejects_widened_current_spread(tmp_path):
     result = CandidateRiskPreflight(authorizer, state).evaluate(candidate())
 
     assert result["status"] == "rejected"
-    assert "planned_entry_invalid" in result["reason"].lower()
+    assert result["entry_allowed"] is False
+    assert result["authorization"] == "not_approved"
+    assert "planned_entry_spread_exceeds_limit" in result["reason"]
+    assert "planned_entry_invalid:PortfolioError" not in result["reason"]
     assert "tickers" in client.read_calls
 
 
