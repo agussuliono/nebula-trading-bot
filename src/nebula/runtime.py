@@ -18,7 +18,8 @@ from .allowlist import (
 from .decision_trace import (
     COMPARISON_BOOL, COMPARISON_GTE, COMPARISON_INFO, COMPARISON_LTE,
     COMPARISON_RANGE, DecisionTrace, GateResult, SymbolTrace,
-    allowlist_sha256, candles_sha256, new_cycle_id, policy_config,
+    allowlist_sha256, candles_sha256, finalize_symbol, is_valid_source_sha,
+    new_cycle_id, policy_config,
 )
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
@@ -162,20 +163,9 @@ class ReadOnlyRuntime:
 
     @staticmethod
     def _finalize_symbol(symbol: SymbolTrace) -> None:
-        """Set the final decision from the recorded gates (the replay rule).
-
-        Eligible only when the symbol reached the ranked stage and every
-        eligibility gate passed; anything else is blocked, with the failed
-        gates' reasons listed. This is the same rule replay_decisions()
-        applies, so a stored trace that replays cleanly is one whose
-        decisions follow from its own gate values.
-        """
-        failed = [g for g in symbol.gates
-                  if g.comparison != COMPARISON_INFO and g.passed is not True]
-        symbol.reasons = [g.reason for g in failed if g.reason]
-        symbol.decision = (
-            "eligible" if symbol.stage == "ranked" and not failed else "blocked"
-        )
+        # Single implementation lives in decision_trace.finalize_symbol;
+        # the replay uses the same rule, so the two cannot drift apart.
+        finalize_symbol(symbol)
 
     def run_once(self) -> dict:
         now = self._now()
@@ -189,6 +179,18 @@ class ReadOnlyRuntime:
             raise RuntimeErrorSafe("Public market universe unavailable; cycle aborted") from exc
         if not isinstance(instruments, list) or not isinstance(tickers, list):
             raise RuntimeErrorSafe("Invalid public market response shape")
+
+        # M-01: freeze the raw market feed for the trace (F-01). The
+        # snapshot is a deep copy so later mutation cannot rewrite the
+        # evidence; a feed that is not JSON-serialisable aborts the
+        # cycle fail-closed instead of storing a partial snapshot.
+        try:
+            raw_instruments = json.loads(json.dumps(instruments))
+            raw_tickers = json.loads(json.dumps(tickers))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeErrorSafe(
+                "Market feed is not a JSON snapshot; cycle aborted"
+            ) from exc
 
         # M-01 decision trace: one record per instrument in the feed, built
         # up as the symbol moves through prefilter -> universe -> analysis
@@ -266,6 +268,12 @@ class ReadOnlyRuntime:
                     raise ValueError("invalid candle response")
                 self._merge_gates(symbol, [GateResult(
                     "candle_fetch", True, True, None, COMPARISON_BOOL, "")])
+                # M-01: store the fetched candles now — even if the
+                # symbol later fails freshness / data points /
+                # volatility — so the replay can recompute every gate
+                # the runtime evaluated from the same snapshot.
+                symbol.candles = candles
+                symbol.candles_sha256 = candles_sha256(candles)
                 closed = closed_candles(candles)
                 self._merge_gates(symbol, [GateResult(
                     "closed_candles", None, len(closed), None, COMPARISON_INFO,
@@ -315,8 +323,6 @@ class ReadOnlyRuntime:
                     })
                     continue
                 candles_by_id[candidate.inst_id] = candles
-                symbol.candles = candles
-                symbol.candles_sha256 = candles_sha256(candles)
                 enriched.append(type(candidate)(candidate.inst_id, candidate.quote_volume,
                                                 candidate.spread_pct, volatility,
                                                 candidate.listing_age_days, points))
@@ -373,7 +379,8 @@ class ReadOnlyRuntime:
                     "ema_signal", None,
                     {"action": detail.action, "reason": detail.reason,
                      "fast_last": detail.ema_fast_last, "slow_last": detail.ema_slow_last,
-                     "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev},
+                     "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev,
+                     "candle_ts": detail.candle_ts},
                     None, COMPARISON_INFO, detail.reason)])
                 if signal.candle_ts <= 0:
                     self._merge_gates(symbol, [GateResult(
@@ -443,6 +450,14 @@ class ReadOnlyRuntime:
             allowlist_version=ALLOWLIST_VERSION,
             allowlist_sha256=allowlist_sha256(),
             symbols=[traces[key] for key in sorted(traces)],
+            raw_instruments=raw_instruments,
+            raw_tickers=raw_tickers,
+            # F-06: mark, never guess. A trace whose source SHA is not
+            # a valid commit SHA is stored as not-evidence and must
+            # never be presented as proof of a cycle.
+            evidence_status=(
+                "evidence" if is_valid_source_sha(self.source_sha)
+                else "not_evidence:invalid_source_sha"),
         )
         try:
             self.state.store_decision_trace(trace)
@@ -488,6 +503,7 @@ class ReadOnlyRuntime:
             "decision_trace_cycle_id": trace.cycle_id,
             "decision_trace_prefilter_count": len(traces),
             "decision_trace_source_sha": self.source_sha,
+            "decision_trace_evidence_status": trace.evidence_status,
             "signal_count": len(reports), "errors": len(errors),
             "mode": result["mode"],
             "timestamp_utc": result["timestamp_utc"],

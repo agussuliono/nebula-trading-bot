@@ -34,6 +34,21 @@ class MarketCandidate:
     data_points: int
 
 
+def _safe_comparison(check) -> bool:
+    """Evaluate a threshold comparison, excluding on a type error.
+
+    A field of the wrong type (for example listing_age_days given as
+    a string) must exclude the candidate, never crash the ranking —
+    the pre-trace code skipped such items before reaching the
+    comparisons. Only TypeError is swallowed: a genuine arithmetic
+    problem must still surface.
+    """
+    try:
+        return bool(check())
+    except TypeError:
+        return False
+
+
 def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
                     max_spread_pct: float, min_volatility_pct: float,
                     max_volatility_pct: float, min_listing_age_days: int,
@@ -50,6 +65,14 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
     appended as {"instrument", "stage": "rank", "gates": [...]} records.
     The eligible set is unchanged: an item is eligible only when every
     gate passes, exactly as before.
+
+    Two volume ranks (F-08) — do not confuse them. The rank this
+    function enforces is ``volume_rank_analysis``: the volume rank of a
+    candidate over the ALLOWLISTED candidate set, applied by the
+    runtime's top-N cut. The other rank, ``volume_rank_prefilter``,
+    is recorded by ``build_candidates`` over the FULL live Spot USDT
+    market universe before the allowlist, is informational only, and
+    never changes candidacy.
     """
     thresholds = (min_quote_volume, max_spread_pct, min_volatility_pct, max_volatility_pct)
     if not all(math.isfinite(x) for x in thresholds):
@@ -67,18 +90,28 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
         if not isinstance(x, MarketCandidate):
             continue
         gates = []
-        decision = check_allowlist(x.inst_id, stage="universe_rank")
-        gates.append(GateResult(
-            "allowlist", decision.allowed, decision.allowed, None, COMPARISON_BOOL,
-            "" if decision.allowed else decision.reason))
-        if not decision.allowed:
-            if rejections is not None:
-                rejections.append(decision)
+        shape_ok = bool(SYMBOL_RE.fullmatch(str(x.inst_id)))
+        # The allowlist is consulted only for well-formed ids, exactly
+        # as before the trace change and exactly as build_candidates
+        # does: a malformed id never reaches the allowlist check and
+        # never produces an allowlist rejection. Without this guard a
+        # malformed instrument would gain a spurious rejection entry.
+        if shape_ok:
+            decision = check_allowlist(x.inst_id, stage="universe_rank")
+            gates.append(GateResult(
+                "allowlist", decision.allowed, decision.allowed, None, COMPARISON_BOOL,
+                "" if decision.allowed else decision.reason))
+            if not decision.allowed:
+                if rejections is not None:
+                    rejections.append(decision)
+        else:
+            gates.append(GateResult(
+                "allowlist", None, None, None, COMPARISON_INFO,
+                "allowlist not evaluated: instrument id is malformed"))
         duplicate = counts.get(x.inst_id, 0) != 1
         gates.append(GateResult(
             "duplicate_candidate", not duplicate, not duplicate, None, COMPARISON_BOOL,
             "" if not duplicate else "duplicate candidate records for instrument"))
-        shape_ok = bool(SYMBOL_RE.fullmatch(str(x.inst_id)))
         values = (x.quote_volume, x.spread_pct, x.volatility_pct)
         values_ok = all(math.isfinite(v) for v in values)
         types_ok = (
@@ -89,30 +122,44 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
         gates.append(GateResult(
             "candidate_well_formed", well_formed, well_formed, None, COMPARISON_BOOL,
             "" if well_formed else "candidate record is malformed or has non-finite values"))
+        # Threshold gates are evaluated defensively: a field of the
+        # wrong type (for example listing_age_days given as a string)
+        # must exclude the item, never crash the ranking. The old code
+        # skipped such items before reaching the comparisons; the gate
+        # records the same exclusion with its reason.
+        volume_ok = _safe_comparison(lambda: x.quote_volume >= min_quote_volume)
         gates.append(GateResult(
-            "quote_volume", x.quote_volume >= min_quote_volume, x.quote_volume,
+            "quote_volume", volume_ok, x.quote_volume,
             min_quote_volume, COMPARISON_GTE,
-            "" if x.quote_volume >= min_quote_volume
+            "" if volume_ok
             else f"quote_volume {x.quote_volume} below minimum {min_quote_volume}"))
+        spread_ok = _safe_comparison(
+            lambda: 0 <= x.spread_pct <= max_spread_pct)
         gates.append(GateResult(
-            "spread", 0 <= x.spread_pct <= max_spread_pct, x.spread_pct,
+            "spread", spread_ok, x.spread_pct,
             [0.0, max_spread_pct], COMPARISON_RANGE,
-            "" if 0 <= x.spread_pct <= max_spread_pct
+            "" if spread_ok
             else f"spread_pct {x.spread_pct} outside [0, {max_spread_pct}]"))
+        volatility_ok = _safe_comparison(
+            lambda: min_volatility_pct <= x.volatility_pct <= max_volatility_pct)
         gates.append(GateResult(
-            "volatility", min_volatility_pct <= x.volatility_pct <= max_volatility_pct,
+            "volatility", volatility_ok,
             x.volatility_pct, [min_volatility_pct, max_volatility_pct], COMPARISON_RANGE,
-            "" if min_volatility_pct <= x.volatility_pct <= max_volatility_pct
+            "" if volatility_ok
             else f"volatility_pct {x.volatility_pct} outside [{min_volatility_pct}, {max_volatility_pct}]"))
+        age_ok = _safe_comparison(
+            lambda: x.listing_age_days >= min_listing_age_days)
         gates.append(GateResult(
-            "listing_age", x.listing_age_days >= min_listing_age_days, x.listing_age_days,
+            "listing_age", age_ok, x.listing_age_days,
             min_listing_age_days, COMPARISON_GTE,
-            "" if x.listing_age_days >= min_listing_age_days
+            "" if age_ok
             else f"listing_age_days {x.listing_age_days} below minimum {min_listing_age_days}"))
+        points_ok = _safe_comparison(
+            lambda: x.data_points >= min_data_points)
         gates.append(GateResult(
-            "data_points", x.data_points >= min_data_points, x.data_points,
+            "data_points", points_ok, x.data_points,
             min_data_points, COMPARISON_GTE,
-            "" if x.data_points >= min_data_points
+            "" if points_ok
             else f"data_points {x.data_points} below minimum {min_data_points}"))
         if trace is not None:
             trace.append({"instrument": x.inst_id, "stage": "rank", "gates": gates})

@@ -276,8 +276,24 @@ class StateStore:
                 config_json TEXT NOT NULL,
                 allowlist_version TEXT NOT NULL,
                 allowlist_sha256 TEXT NOT NULL,
+                raw_instruments_json TEXT,
+                raw_tickers_json TEXT,
+                evidence_status TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )""")
+            # F-01/F-06: raw feed snapshot + evidence status on the
+            # header. Additive migration; rows written before this
+            # change read back with an empty snapshot (replay reports
+            # NOT_REPRODUCIBLE) and an evidence status derived from
+            # their source SHA.
+            trace_columns = {row["name"] for row in db.execute(
+                "PRAGMA table_info(decision_traces)")}
+            if "raw_instruments_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN raw_instruments_json TEXT")
+            if "raw_tickers_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN raw_tickers_json TEXT")
+            if "evidence_status" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN evidence_status TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS decision_trace_symbols (
                 cycle_id TEXT NOT NULL REFERENCES decision_traces(cycle_id),
                 instrument TEXT NOT NULL,
@@ -1246,11 +1262,15 @@ class StateStore:
             db.execute(
                 """INSERT INTO decision_traces(
                     cycle_id,candle_ts,bar,source_sha,now_ms,config_json,
-                    allowlist_version,allowlist_sha256)
-                   VALUES(?,?,?,?,?,?,?,?)""",
+                    allowlist_version,allowlist_sha256,raw_instruments_json,
+                    raw_tickers_json,evidence_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (parsed.cycle_id, parsed.candle_ts, parsed.bar, parsed.source_sha,
                  parsed.now_ms, json.dumps(parsed.config, sort_keys=True),
-                 parsed.allowlist_version, parsed.allowlist_sha256),
+                 parsed.allowlist_version, parsed.allowlist_sha256,
+                 json.dumps(parsed.raw_instruments, sort_keys=True),
+                 json.dumps(parsed.raw_tickers, sort_keys=True),
+                 parsed.evidence_status),
             )
             for symbol in parsed.symbols:
                 row = symbol.to_dict()
@@ -1324,6 +1344,12 @@ class StateStore:
                 allowlist_version=str(header["allowlist_version"]),
                 allowlist_sha256=str(header["allowlist_sha256"]),
                 symbols=symbols,
+                raw_instruments=json.loads(header["raw_instruments_json"])
+                if header["raw_instruments_json"] is not None else [],
+                raw_tickers=json.loads(header["raw_tickers_json"])
+                if header["raw_tickers_json"] is not None else [],
+                evidence_status=str(header["evidence_status"])
+                if header["evidence_status"] is not None else "",
             )
         except (TypeError, ValueError, KeyError) as exc:
             raise ValueError("Persisted decision trace is corrupt") from exc
