@@ -8,11 +8,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
+import os
 
 from .allowlist import (
     ALLOWLIST_VERSION,
     AllowlistAuditError,
     record_allowlist_rejection,
+)
+from .decision_trace import (
+    COMPARISON_BOOL, COMPARISON_GTE, COMPARISON_INFO, COMPARISON_LTE,
+    COMPARISON_RANGE, DecisionTrace, GateResult, SymbolTrace,
+    allowlist_sha256, candles_sha256, new_cycle_id, policy_config,
 )
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
@@ -20,7 +26,7 @@ from .scanner import (
     MAX_TICKER_AGE_MS, build_candidates, candle_range_volatility,
     rank_candidates, valid_traded_candle_count,
 )
-from .strategy import trend_signal, closed_candles
+from .strategy import Signal, trend_signal_detail, closed_candles
 
 
 @dataclass(frozen=True)
@@ -80,12 +86,18 @@ class ReadOnlyRuntime:
     BAR_MS = {"1H": 3_600_000, "4H": 14_400_000, "1D": 86_400_000}
 
     def __init__(self, client, state_store, *, policy: RuntimePolicy | None = None,
-                 circuit_breaker=None, clock=None):
+                 circuit_breaker=None, clock=None, source_sha: str | None = None):
         self.client = client
         self.state = state_store
         self.policy = policy or RuntimePolicy()
         self.circuit_breaker = circuit_breaker
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        # M-01: the trace pins the commit that produced it. Prefer the
+        # explicit argument, then the execution environment's pin, and
+        # record "unknown" rather than guessing when neither is set.
+        self.source_sha = (
+            source_sha or os.environ.get("NEBULA_SOURCE_SHA") or "unknown"
+        )
         with self.state._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS runtime_signals (
                 instrument TEXT NOT NULL,
@@ -132,6 +144,39 @@ class ReadOnlyRuntime:
         except Exception as exc:
             return None, "rejected:" + type(exc).__name__
 
+    @staticmethod
+    def _trace_symbol(traces: dict[str, SymbolTrace], instrument: str) -> SymbolTrace:
+        symbol = traces.get(instrument)
+        if symbol is None:
+            symbol = SymbolTrace(instrument=instrument, stage="prefilter", decision="blocked")
+            traces[instrument] = symbol
+        return symbol
+
+    @staticmethod
+    def _merge_gates(symbol: SymbolTrace, gates: list[GateResult]) -> None:
+        seen = {g.gate for g in symbol.gates}
+        for gate in gates:
+            if gate.gate not in seen:
+                symbol.gates.append(gate)
+                seen.add(gate.gate)
+
+    @staticmethod
+    def _finalize_symbol(symbol: SymbolTrace) -> None:
+        """Set the final decision from the recorded gates (the replay rule).
+
+        Eligible only when the symbol reached the ranked stage and every
+        eligibility gate passed; anything else is blocked, with the failed
+        gates' reasons listed. This is the same rule replay_decisions()
+        applies, so a stored trace that replays cleanly is one whose
+        decisions follow from its own gate values.
+        """
+        failed = [g for g in symbol.gates
+                  if g.comparison != COMPARISON_INFO and g.passed is not True]
+        symbol.reasons = [g.reason for g in failed if g.reason]
+        symbol.decision = (
+            "eligible" if symbol.stage == "ranked" and not failed else "blocked"
+        )
+
     def run_once(self) -> dict:
         now = self._now()
         now_ms = int(now.timestamp() * 1000)
@@ -145,15 +190,30 @@ class ReadOnlyRuntime:
         if not isinstance(instruments, list) or not isinstance(tickers, list):
             raise RuntimeErrorSafe("Invalid public market response shape")
 
+        # M-01 decision trace: one record per instrument in the feed, built
+        # up as the symbol moves through prefilter -> universe -> analysis
+        # -> ranked. Symbols that fail early keep their full gate record;
+        # nothing is dropped just because it never reached analysis.
+        traces: dict[str, SymbolTrace] = {}
+
         # Universe = live Spot USDT instruments intersected with the Demo
         # asset allowlist. Rejections are audit-logged below, never silent.
         allowlist_rejections = []
-        raw_candidates = build_candidates(instruments, tickers, now_ms=now_ms,
-                                          max_ticker_age_ms=self.policy.max_ticker_age_ms,
-                                          rejections=allowlist_rejections)
+        prefilter_records = []
+        raw_candidates = build_candidates(
+            instruments, tickers, now_ms=now_ms,
+            max_ticker_age_ms=self.policy.max_ticker_age_ms,
+            rejections=allowlist_rejections, trace=prefilter_records,
+            top_n=self.policy.max_symbols_to_analyze)
         tick_by_id = {x.get("instId"): x for x in tickers if isinstance(x, dict) and x.get("instId")}
         instrument_by_id = {x.get("instId"): x for x in instruments
                             if isinstance(x, dict) and x.get("instId")}
+        for record in prefilter_records:
+            symbol = self._trace_symbol(traces, record["instrument"])
+            symbol.instrument_row = record.get("instrument_row")
+            symbol.ticker_row = record.get("ticker_row")
+            self._merge_gates(symbol, record["gates"])
+
         enriched = []
         candles_by_id = {}
         stale = []
@@ -163,23 +223,79 @@ class ReadOnlyRuntime:
 
         # Prioritize liquid instruments before making bounded candle requests.
         raw_candidates.sort(key=lambda x: (x.quote_volume, -x.spread_pct), reverse=True)
+        for position, candidate in enumerate(raw_candidates):
+            symbol = self._trace_symbol(traces, candidate.inst_id)
+            if position < self.policy.max_symbols_to_analyze:
+                # Provisional: promoted to "ranked" only if every rank
+                # gate passes; otherwise it stays at "analysis".
+                symbol.stage = "analysis"
+            else:
+                self._merge_gates(symbol, [GateResult(
+                    "volume_rank_analysis", False, position + 1,
+                    self.policy.max_symbols_to_analyze, COMPARISON_LTE,
+                    f"candidate volume rank {position + 1} exceeds top-{self.policy.max_symbols_to_analyze}")])
+                symbol.stage = "universe"
+
         for candidate in raw_candidates[:self.policy.max_symbols_to_analyze]:
+            symbol = self._trace_symbol(traces, candidate.inst_id)
+            # Candidate-level gates, known without candles: recorded here
+            # so a symbol that fails on candles still shows them.
+            self._merge_gates(symbol, [
+                GateResult(
+                    "quote_volume",
+                    candidate.quote_volume >= self.policy.min_quote_volume,
+                    candidate.quote_volume, self.policy.min_quote_volume, COMPARISON_GTE,
+                    "" if candidate.quote_volume >= self.policy.min_quote_volume
+                    else f"quote_volume {candidate.quote_volume} below minimum {self.policy.min_quote_volume}"),
+                GateResult(
+                    "spread", 0 <= candidate.spread_pct <= self.policy.max_spread_pct,
+                    candidate.spread_pct, [0.0, self.policy.max_spread_pct], COMPARISON_RANGE,
+                    "" if 0 <= candidate.spread_pct <= self.policy.max_spread_pct
+                    else f"spread_pct {candidate.spread_pct} outside [0, {self.policy.max_spread_pct}]"),
+                GateResult(
+                    "listing_age",
+                    candidate.listing_age_days >= self.policy.min_listing_age_days,
+                    candidate.listing_age_days, self.policy.min_listing_age_days, COMPARISON_GTE,
+                    "" if candidate.listing_age_days >= self.policy.min_listing_age_days
+                    else f"listing_age_days {candidate.listing_age_days} below minimum {self.policy.min_listing_age_days}"),
+            ])
             try:
                 candles = self.client.get_candles(candidate.inst_id, self.policy.bar,
                                                   self.policy.candle_limit)
                 if not isinstance(candles, list):
                     raise ValueError("invalid candle response")
+                self._merge_gates(symbol, [GateResult(
+                    "candle_fetch", True, True, None, COMPARISON_BOOL, "")])
                 closed = closed_candles(candles)
+                self._merge_gates(symbol, [GateResult(
+                    "closed_candles", None, len(closed), None, COMPARISON_INFO,
+                    f"{len(closed)} confirmed candles")])
                 if not closed:
+                    self._merge_gates(symbol, [GateResult(
+                        "candle_fresh", False, None,
+                        interval * self.policy.max_candle_age_intervals, COMPARISON_LTE,
+                        "no confirmed candles")])
                     stale.append(candidate.inst_id)
                     continue
                 last_ts = int(closed[-1][0])
                 age_ms = now_ms - last_ts
-                if age_ms < 0 or age_ms > interval * self.policy.max_candle_age_intervals:
+                fresh = 0 <= age_ms <= interval * self.policy.max_candle_age_intervals
+                self._merge_gates(symbol, [GateResult(
+                    "candle_fresh", fresh, age_ms,
+                    interval * self.policy.max_candle_age_intervals, COMPARISON_LTE,
+                    "" if fresh
+                    else f"last closed candle is {age_ms}ms old, limit {interval * self.policy.max_candle_age_intervals}ms")])
+                if not fresh:
                     stale.append(candidate.inst_id)
                     continue
                 points = valid_traded_candle_count(candles)
-                if points < self.policy.min_data_points:
+                points_ok = points >= self.policy.min_data_points
+                self._merge_gates(symbol, [GateResult(
+                    "data_points", points_ok, points, self.policy.min_data_points,
+                    COMPARISON_GTE,
+                    "" if points_ok
+                    else f"valid traded candles {points} below minimum {self.policy.min_data_points}")])
+                if not points_ok:
                     data_quality_rejected.append({
                         "instrument": candidate.inst_id,
                         "valid_traded_candles": points,
@@ -187,7 +303,11 @@ class ReadOnlyRuntime:
                     })
                     continue
                 volatility, volatility_points = candle_range_volatility(candles, window=24)
-                if volatility_points == 0:
+                vol_ok = volatility_points >= 1
+                self._merge_gates(symbol, [GateResult(
+                    "volatility_available", vol_ok, volatility_points, 1, COMPARISON_GTE,
+                    "" if vol_ok else "no volatility observations")])
+                if not vol_ok:
                     data_quality_rejected.append({
                         "instrument": candidate.inst_id,
                         "valid_traded_candles": points,
@@ -195,13 +315,20 @@ class ReadOnlyRuntime:
                     })
                     continue
                 candles_by_id[candidate.inst_id] = candles
+                symbol.candles = candles
+                symbol.candles_sha256 = candles_sha256(candles)
                 enriched.append(type(candidate)(candidate.inst_id, candidate.quote_volume,
                                                 candidate.spread_pct, volatility,
                                                 candidate.listing_age_days, points))
             except Exception as exc:
                 errors.append({"instrument": candidate.inst_id,
                                "error_type": type(exc).__name__, "stage": "candles"})
+                if not any(g.gate == "candle_stage_error" for g in symbol.gates):
+                    self._merge_gates(symbol, [GateResult(
+                        "candle_stage_error", False, False, None, COMPARISON_BOOL,
+                        f"candle stage failed: {type(exc).__name__}")])
 
+        rank_records = []
         ranked = rank_candidates(
             enriched, min_quote_volume=self.policy.min_quote_volume,
             max_spread_pct=self.policy.max_spread_pct,
@@ -210,7 +337,14 @@ class ReadOnlyRuntime:
             min_listing_age_days=self.policy.min_listing_age_days,
             min_data_points=self.policy.min_data_points,
             rejections=allowlist_rejections,
+            trace=rank_records,
         )
+        ranked_ids = {c.inst_id for c in ranked}
+        for record in rank_records:
+            symbol = self._trace_symbol(traces, record["instrument"])
+            self._merge_gates(symbol, record["gates"])
+            if record["instrument"] in ranked_ids:
+                symbol.stage = "ranked"
         # Fail-closed audit (M05-08): if a rejection cannot be written to
         # the audit log, the cycle aborts without reporting success, so no
         # status can claim the audit is complete when a rejection event
@@ -229,8 +363,22 @@ class ReadOnlyRuntime:
             try:
                 candles = candles_by_id[candidate.inst_id]
                 ticker = tick_by_id[candidate.inst_id]
-                signal = trend_signal(candles, self.policy.fast_ema, self.policy.slow_ema)
+                detail = trend_signal_detail(candles, self.policy.fast_ema, self.policy.slow_ema)
+                # Signal is built from the same detail object, never
+                # recomputed: trend_signal() delegates to
+                # trend_signal_detail(), so the two cannot diverge.
+                signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                symbol = self._trace_symbol(traces, candidate.inst_id)
+                self._merge_gates(symbol, [GateResult(
+                    "ema_signal", None,
+                    {"action": detail.action, "reason": detail.reason,
+                     "fast_last": detail.ema_fast_last, "slow_last": detail.ema_slow_last,
+                     "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev},
+                    None, COMPARISON_INFO, detail.reason)])
                 if signal.candle_ts <= 0:
+                    self._merge_gates(symbol, [GateResult(
+                        "signal_computed", False, False, None, COMPARISON_BOOL,
+                        "signal has no candle timestamp")])
                     continue
                 is_new = self._persist_signal(candidate.inst_id, signal.candle_ts,
                                               signal.action, signal.reason)
@@ -269,6 +417,39 @@ class ReadOnlyRuntime:
             except Exception as exc:
                 errors.append({"instrument": candidate.inst_id,
                                "error_type": type(exc).__name__, "stage": "signal_or_plan"})
+                symbol = self._trace_symbol(traces, candidate.inst_id)
+                if not any(g.gate == "signal_computed" for g in symbol.gates):
+                    self._merge_gates(symbol, [GateResult(
+                        "signal_computed", False, False, None, COMPARISON_BOOL,
+                        f"signal or plan stage failed: {type(exc).__name__}")])
+
+        # M-01: persist the full decision trace fail-closed. A cycle whose
+        # trace cannot be stored aborts without a runtime_cycle_completed
+        # event, so no status can claim a trace that was never stored.
+        # Residual: signals already persisted in the loop above stay
+        # recorded (they are idempotent by instrument/candle/action), but
+        # without the cycle event the cycle is visibly incomplete.
+        bar_ms = self.BAR_MS[self.policy.bar]
+        expected_slot = (now_ms // bar_ms) * bar_ms - bar_ms
+        for symbol in traces.values():
+            self._finalize_symbol(symbol)
+        trace = DecisionTrace(
+            cycle_id=new_cycle_id(),
+            candle_ts=expected_slot if expected_slot > 0 else 0,
+            bar=self.policy.bar,
+            source_sha=self.source_sha,
+            now_ms=now_ms,
+            config=policy_config(self.policy),
+            allowlist_version=ALLOWLIST_VERSION,
+            allowlist_sha256=allowlist_sha256(),
+            symbols=[traces[key] for key in sorted(traces)],
+        )
+        try:
+            self.state.store_decision_trace(trace)
+        except Exception as exc:
+            raise RuntimeErrorSafe(
+                "Decision trace persistence failed; cycle aborted"
+            ) from exc
 
         result = {
             "mode": "read_only_analysis",
@@ -276,10 +457,12 @@ class ReadOnlyRuntime:
             "timestamp_utc": now.isoformat(),
             "bar": self.policy.bar,
             "universe_count": len(raw_candidates),
+            "prefilter_count": len(traces),
             "analyzed_count": min(len(raw_candidates), self.policy.max_symbols_to_analyze),
             "eligible_count": len(ranked),
             "allowlist_version": ALLOWLIST_VERSION,
             "allowlist_rejections": [d.as_audit_details() for d in allowlist_rejections],
+            "decision_trace": trace.summary(),
             "stale_instruments": stale,
             "data_quality_rejected": data_quality_rejected,
             "errors": errors,
@@ -295,8 +478,6 @@ class ReadOnlyRuntime:
         # Record the cycle's expected closed-candle slot even when every
         # asset was filtered out, so a completed cycle is never invisible
         # to gap monitoring.
-        bar_ms = self.BAR_MS[self.policy.bar]
-        expected_slot = (now_ms // bar_ms) * bar_ms - bar_ms
         if expected_slot > 0:
             candle_timestamps.append(expected_slot)
         self.state.record_event("runtime_cycle_completed", None, {
@@ -304,6 +485,9 @@ class ReadOnlyRuntime:
             "eligible_count": result["eligible_count"],
             "allowlist_version": ALLOWLIST_VERSION,
             "allowlist_rejections": len(allowlist_rejections),
+            "decision_trace_cycle_id": trace.cycle_id,
+            "decision_trace_prefilter_count": len(traces),
+            "decision_trace_source_sha": self.source_sha,
             "signal_count": len(reports), "errors": len(errors),
             "mode": result["mode"],
             "timestamp_utc": result["timestamp_utc"],
