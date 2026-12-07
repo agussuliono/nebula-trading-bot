@@ -37,8 +37,8 @@ def test_candle_volatility_ignores_unconfirmed():
 
 def test_rank_uses_volatility_listing_age_and_data_quality_tiebreakers():
     items = [
-        MarketCandidate("AA-USDT", 1000, .1, .2, 100, 80),
-        MarketCandidate("BB-USDT", 1000, .1, 1.0, 200, 90),
+        MarketCandidate("ADA-USDT", 1000, .1, .2, 100, 80),
+        MarketCandidate("BTC-USDT", 1000, .1, 1.0, 200, 90),
         MarketCandidate("CC-USDT", 1000, .1, 1.0, 100, 90),
     ]
     got = rank_candidates(items, min_quote_volume=100, max_spread_pct=.5,
@@ -46,7 +46,7 @@ def test_rank_uses_volatility_listing_age_and_data_quality_tiebreakers():
                           min_listing_age_days=30, min_data_points=50)
     # Midpoint volatility is 1.0%; among equally liquid/tight candidates,
     # B wins on listing age, then data completeness is the next tie-break.
-    assert [x.inst_id for x in got] == ["BB-USDT", "CC-USDT", "AA-USDT"]
+    assert [x.inst_id for x in got] == ["BTC-USDT", "CC-USDT", "ADA-USDT"]
 
 
 def test_volatility_uses_true_range_and_ignores_zero_volume_and_unconfirmed():

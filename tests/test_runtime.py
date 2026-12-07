@@ -19,14 +19,14 @@ class FakePublicClient:
         self.calls.append("instruments")
         if self.fail:
             raise OSError("network unavailable")
-        return [{"instId": "AAA-USDT", "instType": "SPOT", "baseCcy": "AAA",
+        return [{"instId": "BTC-USDT", "instType": "SPOT", "baseCcy": "BTC",
                  "quoteCcy": "USDT", "tickSz": "0.1", "lotSz": "0.001",
                  "minSz": "0.001", "state": "live",
                  "listTime": "1600000000000"}]
 
     def get_tickers(self):
         self.calls.append("tickers")
-        return [{"instId": "AAA-USDT", "bidPx": "99", "askPx": "99.1",
+        return [{"instId": "BTC-USDT", "bidPx": "99", "askPx": "99.1",
                  "volCcy24h": "5000000", "bidSz": "100", "askSz": "100", "ts": "1799999999000", "last": "99.05"}]
 
     def get_candles(self, inst_id, bar, limit):
@@ -106,7 +106,7 @@ def test_runtime_excludes_stale_candles(tmp_path):
     result = runtime.run_once()
     assert result["eligible_count"] == 0
     assert result["signals"] == []
-    assert result["stale_instruments"] == ["AAA-USDT"]
+    assert result["stale_instruments"] == ["BTC-USDT"]
 
 
 
@@ -118,7 +118,7 @@ def test_runtime_builds_candidate_entry_plan_without_authorizing_or_submitting(m
     )
     runtime, state = _runtime(tmp_path, FakePublicClient(), entry_plan_policy=policy)
     # Use the latest confirmed candle timestamp from the exact feed.
-    original = FakePublicClient().get_candles("AAA-USDT", "1H", 100)
+    original = FakePublicClient().get_candles("BTC-USDT", "1H", 100)
     latest_ts = int(original[0][0])
     monkeypatch.setattr(
         "nebula.runtime.trend_signal",
@@ -143,7 +143,7 @@ def test_runtime_builds_candidate_entry_plan_without_authorizing_or_submitting(m
 
 def test_runtime_does_not_build_candidate_plan_without_explicit_risk_limits(monkeypatch, tmp_path):
     runtime, _ = _runtime(tmp_path, FakePublicClient())
-    latest_ts = int(FakePublicClient().get_candles("AAA-USDT", "1H", 100)[0][0])
+    latest_ts = int(FakePublicClient().get_candles("BTC-USDT", "1H", 100)[0][0])
     monkeypatch.setattr(
         "nebula.runtime.trend_signal",
         lambda candles, fast, slow: SimpleNamespace(
@@ -165,7 +165,7 @@ def test_runtime_blocks_candidate_plan_when_circuit_breaker_halted(monkeypatch, 
     policy = EntryPlanPolicy(risk_budget_quote="10", max_notional_quote="1000")
     runtime, _ = _runtime(tmp_path, FakePublicClient(), entry_plan_policy=policy)
     runtime.circuit_breaker = HaltedBreaker()
-    latest_ts = int(FakePublicClient().get_candles("AAA-USDT", "1H", 100)[0][0])
+    latest_ts = int(FakePublicClient().get_candles("BTC-USDT", "1H", 100)[0][0])
     monkeypatch.setattr(
         "nebula.runtime.trend_signal",
         lambda candles, fast, slow: SimpleNamespace(
@@ -199,7 +199,7 @@ def test_runtime_requires_minimum_valid_traded_candles_not_just_closed_rows(tmp_
     assert result["eligible_count"] == 0
     assert result["signals"] == []
     assert result["data_quality_rejected"] == [{
-        "instrument": "AAA-USDT",
+        "instrument": "BTC-USDT",
         "valid_traded_candles": 50,
         "required": 51,
     }]

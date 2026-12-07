@@ -250,11 +250,16 @@ class DemoProtectionManager:
         updated = self.state.update_protection_intent(
             entry_client_order_id, mapped, exchange_algo_id=str(row.get("algoId") or "") or None,
             error_type=("ExchangeAlgoFailed" if mapped == "failed" else None))
-        if mapped in {"triggered", "partially_failed"}:
+        # A triggered, partially failed, or canceled OCO may all have
+        # spawned child orders. Reconcile them read-only: no replacement
+        # OCO is ever placed on this path, and the position lock is never
+        # released here. An outcome without visible children is still
+        # unresolved — keep the lock and surface the exact exchange state.
+        if mapped in {"triggered", "partially_failed", "canceled"}:
             child_ids = row.get("ordIdList") or ([row["ordId"]] if row.get("ordId") else [])
             if child_ids or self.state.list_exit_child_orders(entry_client_order_id):
                 return self.reconcile_exit_children(entry_client_order_id, child_order_ids=child_ids or None)
-            # A partial outcome without visible children is still unresolved.
+            # A partial or canceled outcome without visible children is still unresolved.
             # Keep the lock and surface the exact exchange state to the caller.
             return {**updated, "position_lock_retained": True,
                     "child_orders_reconciled": False}

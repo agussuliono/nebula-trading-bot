@@ -10,6 +10,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from .allowlist import ALLOWLIST_VERSION
+
 
 class _RestoreLockedConnection:
     """sqlite3 connection wrapper holding a shared restore lock.
@@ -152,6 +154,12 @@ class StateStore:
                 db.execute("ALTER TABLE intents ADD COLUMN position_client_order_id TEXT")
             if "risk_plan_json" not in columns:
                 db.execute("ALTER TABLE intents ADD COLUMN risk_plan_json TEXT")
+            # M05-11: bind each intent to the allowlist version in force
+            # when it was reserved. Additive migration; pre-existing rows
+            # keep NULL, which reads as "version unknown" — never as the
+            # current version.
+            if "allowlist_version" not in columns:
+                db.execute("ALTER TABLE intents ADD COLUMN allowlist_version TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS idx_intents_status ON intents(status)")
             db.execute("""CREATE TABLE IF NOT EXISTS order_snapshots (
                 client_order_id TEXT PRIMARY KEY REFERENCES intents(client_order_id),
@@ -345,8 +353,8 @@ class StateStore:
     def reserve_intent(self, client_order_id: str, instrument: str, candle_ts: int, side: str) -> bool:
         with self._connect() as db:
             cursor = db.execute(
-                "INSERT OR IGNORE INTO intents(client_order_id,instrument,candle_ts,side,status) VALUES(?,?,?,?, 'reserved')",
-                (client_order_id, instrument, candle_ts, side),
+                "INSERT OR IGNORE INTO intents(client_order_id,instrument,candle_ts,side,status,allowlist_version) VALUES(?,?,?,?, 'reserved',?)",
+                (client_order_id, instrument, candle_ts, side, ALLOWLIST_VERSION),
             )
             return cursor.rowcount == 1
 
@@ -354,7 +362,18 @@ class StateStore:
         """Apply only forward, evidence-compatible order-intent transitions."""
         allowed = {
             "reserved": {"submitting", "rejected"},
-            "submitting": {"acknowledged", "submission_unknown", "rejected"},
+            # M05-10: a `submitting` intent may be found live/filled/canceled
+            # after the process died between exchange acceptance and the local
+            # acknowledgement. Reconcile queries the exchange for it exactly
+            # like for `acknowledged`/`submission_unknown`, so the same
+            # exchange-evidence states are reachable; the no-resubmit rule
+            # lives in the order manager (client_order_id uniqueness), not
+            # in this transition table.
+            "submitting": {
+                "acknowledged", "submission_unknown", "live",
+                "partially_filled", "filled", "canceled", "mmp_canceled",
+                "rejected",
+            },
             "submission_unknown": {
                 "submission_unknown", "acknowledged", "live", "partially_filled",
                 "filled", "canceled", "mmp_canceled", "rejected",
@@ -455,6 +474,10 @@ class StateStore:
             encoded_plan = json.dumps({
                 "instrument": instrument,
                 **{key: str(value) for key, value in values.items()},
+                # M05-11: the persisted plan carries the allowlist version
+                # in force at approval, so the order stays traceable to
+                # the permission configuration that authorized it.
+                "allowlist_version": ALLOWLIST_VERSION,
             }, sort_keys=True, separators=(",", ":"))
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -466,8 +489,8 @@ class StateStore:
                 raise RuntimeError(f"Single-position slot is occupied by {lock['owner_client_order_id']} ({lock['instrument']})")
             db.execute("INSERT INTO position_lock(singleton,owner_client_order_id,instrument) VALUES(1,?,?)",
                        (client_order_id, instrument))
-            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,risk_plan_json) VALUES(?,?,?,?,'reserved',?)",
-                       (client_order_id, instrument, candle_ts, side, encoded_plan))
+            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,risk_plan_json,allowlist_version) VALUES(?,?,?,?,'reserved',?,?)",
+                       (client_order_id, instrument, candle_ts, side, encoded_plan, ALLOWLIST_VERSION))
             db.execute(
                 "INSERT INTO trade_episodes(trade_episode_id,entry_client_order_id,instrument,signal_key) VALUES(?,?,?,?)",
                 (str(uuid.uuid4()), client_order_id, instrument, signal_key),
@@ -698,8 +721,8 @@ class StateStore:
                 raise RuntimeError(
                     "Exit size exceeds the position's reconciled net inventory"
                 )
-            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,position_client_order_id) VALUES(?,?,?,?,'reserved',?)",
-                       (client_order_id, instrument, candle_ts, side, position_client_order_id))
+            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,position_client_order_id,allowlist_version) VALUES(?,?,?,?,'reserved',?,?)",
+                       (client_order_id, instrument, candle_ts, side, position_client_order_id, ALLOWLIST_VERSION))
             return True
 
     def get_position_lock(self) -> dict[str, Any] | None:
@@ -1356,7 +1379,24 @@ class StateStore:
             # move a triggered/canceled/failed intent back into an earlier state.
             if row["status"] in {"active", "triggered", "partially_failed", "canceled", "failed"} and status in {"submitting", "submission_unknown"}:
                 raise ValueError("Cannot resubmit a terminal or active OCO intent")
-            if row["status"] in {"triggered", "partially_failed", "canceled", "failed"} and status != row["status"]:
+            # M05-10: "triggered" may advance to "partially_failed" on fresh
+            # exchange evidence — an OCO that already triggered can later
+            # report a failed leg, and its child orders must stay
+            # reconcilable. The same holds for "canceled": an OCO that
+            # already triggered can later be reported canceled, and
+            # refusing that move would leave reconcile unable to reach
+            # the child orders at all. Both moves are forward-only to a
+            # terminal state, on fresh exchange evidence; every other move
+            # out of triggered/partially_failed/canceled/failed is a
+            # regression and stays blocked (partially_failed is terminal:
+            # it never goes back to triggered or active, and
+            # canceled/failed never change at all). The alternative —
+            # reconciling children without recording the OCO's true
+            # terminal state — was rejected: it would leave a stale
+            # `triggered` intent that blocks every later reconcile.
+            if row["status"] == "triggered" and status not in {"triggered", "partially_failed", "canceled"}:
+                raise ValueError("Cannot regress or overwrite a terminal OCO state")
+            if row["status"] in {"partially_failed", "canceled", "failed"} and status != row["status"]:
                 raise ValueError("Cannot regress or overwrite a terminal OCO state")
             db.execute("""UPDATE protection_intents SET status=?,
                 exchange_algo_id=COALESCE(?,exchange_algo_id),last_error_type=?,updated_at=CURRENT_TIMESTAMP
