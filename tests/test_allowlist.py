@@ -1211,3 +1211,272 @@ def test_legacy_forbidden_asset_with_null_version_still_refused(tmp_path):
     assert outcome["status"] == "submission_unknown"
     assert restarted.get_intent("NBOLDPEPE")["allowlist_version"] is None
     assert client.place_calls == 0
+
+# --- Case 7: triggered OCO reported `canceled` by the exchange ------------
+# Verdict re-audit 2026-12-07 21.35 WIB left M05-10 PARTIALLY CLOSED on
+# exactly this gap: local `triggered` + exchange `canceled` was rejected
+# by the state machine, so reconcile raised before the child orders were
+# ever reconciled and the position stayed locked pending manual resolution.
+# Every test below simulates a restart with fresh manager/store objects
+# over the same state file and asserts zero order writes.
+
+def _canceled_oco_client(*, child_state="filled", child_fill="0.004",
+                         ord_id_list=("20001",), algo_id="9992"):
+    """Exchange reports the OCO canceled, with a child order already formed."""
+    child_rows = {}
+    fills = {}
+    if ord_id_list:
+        child_rows = {"20001": [{"ordId": "20001", "state": child_state,
+                                 "sz": "0.004", "accFillSz": child_fill,
+                                 "avgPx": "0.02", "fee": "0", "feeCcy": "USDT"}]}
+        fills = {
+            "20001": [_fill(instrument="PEPE-USDT", order_id="20001",
+                            trade_id="80001", side="sell", size=child_fill,
+                            price="0.02")],
+            "10001": [_fill(instrument="PEPE-USDT", order_id="10001",
+                            trade_id="70001", side="buy", size="0.004",
+                            price="0.01", fee="-0.01")],
+        }
+    return _RecoveryProtectionClient(
+        algo_rows=[{"algoClOrdId": "NBPLEGACYOCO", "algoId": algo_id,
+                    "state": "canceled", "ordIdList": list(ord_id_list)}],
+        child_rows=child_rows, fills=fills)
+
+
+class _FlatAccountClient(_RecoveryProtectionClient):
+    """Recovery client plus a flat account view for finalize tests."""
+
+    def get_balance(self):
+        return [{"details": [
+            {"ccy": "PEPE", "availBal": "0", "frozenBal": "0", "liab": "0"},
+            {"ccy": "USDT", "availBal": "100", "frozenBal": "0", "liab": "0"},
+        ]}]
+
+    def get_pending_orders(self, inst_type="SPOT"):
+        return []
+
+    def get_pending_algo_orders(self, kind):
+        return []
+
+
+def test_restart_triggered_oco_canceled_reconciles_filled_child_without_new_oco(tmp_path):
+    # Requirement 1 + 2: local `triggered`, exchange says `canceled`, the
+    # child sell is fully filled. The child must be reconciled (fill
+    # evidence intact) with no new OCO and no other order write.
+    db_path = str(tmp_path / "legacy-oco-triggered-canceled.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _canceled_oco_client()
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    _assert_partial_oco_reconciled(restarted, client, result, "canceled")
+    assert restarted.get_protection_intent(entry_id)["status"] == "canceled"
+
+    # Fill evidence survives reconcile: both the entry buy and the child
+    # sell executions are readable from the persisted ledger afterwards.
+    ledger = restarted.list_fills("PEPE-USDT", ["20001", "10001"])
+    assert {row["trade_id"] for row in ledger} == {"70001", "80001"}
+    assert {row["fill_size"] for row in ledger} == {"0.004"}
+
+    # Reconciling again is idempotent: a locally canceled OCO is terminal
+    # and is returned without any further exchange write.
+    again = protection.reconcile(entry_id)
+    assert again["status"] == "canceled"
+    assert len(restarted.list_exit_child_orders(entry_id)) == 1
+    assert client.write_calls == []
+
+
+def test_restart_triggered_oco_canceled_reconciles_partially_filled_child(tmp_path):
+    # Requirement 1 + 2 with a partially filled child: the child is
+    # reconciled to its real filled size, the accounting stays incomplete,
+    # and no write is attempted.
+    db_path = str(tmp_path / "legacy-oco-triggered-canceled-partial.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _canceled_oco_client(child_state="partially_filled",
+                                  child_fill="0.002")
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "canceled"
+    assert result["position_lock_retained"] is True
+    assert len(result["child_orders"]) == 1
+    assert result["child_orders"][0]["state"] == "partially_filled"
+    assert result["child_orders"][0]["cumulative_fill_size"] == "0.002"
+    # Buy 0.004 vs sell 0.002: the position is not flat, so the accounting
+    # is explicitly incomplete — nothing may be finalized from it.
+    assert result["accounting"]["accounting_complete"] is False
+    assert result["accounting"]["is_flat_by_fill_ledger"] is False
+    assert client.write_calls == []
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+    # Requirement 3 (negative side): finalize refuses while the exit is
+    # unresolved, and the lock stays held.
+    outcome = protection.finalize_position_if_flat(entry_id, accounting=result["accounting"])
+    assert outcome["released"] is False
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+
+def test_restart_triggered_oco_canceled_without_children_keeps_lock(tmp_path):
+    # A canceled OCO with no child orders at all: the status still reaches
+    # its true terminal state, but there is nothing to reconcile and the
+    # lock is retained — the position is unresolved, not flat.
+    db_path = str(tmp_path / "legacy-oco-triggered-canceled-nochild.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_entry(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _canceled_oco_client(ord_id_list=())
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "canceled"
+    assert result["position_lock_retained"] is True
+    assert result["child_orders_reconciled"] is False
+    assert client.write_calls == []
+    assert restarted.get_protection_intent(entry_id)["status"] == "canceled"
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+    outcome = protection.finalize_position_if_flat(
+        entry_id, accounting={"accounting_complete": False,
+                              "is_flat_by_fill_ledger": False})
+    assert outcome["released"] is False
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+
+def test_finalize_after_triggered_canceled_releases_lock_only_when_flat(tmp_path):
+    # Requirement 3 (positive side): once the canceled OCO's filled child
+    # proves the round trip flat AND a fresh account snapshot agrees, the
+    # lock may be released. Before that point it is held (see the two
+    # tests above); the release here is the evidence-gated exception.
+    db_path = str(tmp_path / "legacy-oco-triggered-canceled-flat.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _FlatAccountClient(
+        algo_rows=[{"algoClOrdId": "NBPLEGACYOCO", "algoId": "9992",
+                    "state": "canceled", "ordIdList": ["20001"]}],
+        child_rows={"20001": [{"ordId": "20001", "state": "filled",
+                               "sz": "0.004", "accFillSz": "0.004",
+                               "avgPx": "0.02", "fee": "0", "feeCcy": "USDT"}]},
+        fills={
+            "20001": [_fill(instrument="PEPE-USDT", order_id="20001",
+                            trade_id="80001", side="sell", size="0.004",
+                            price="0.02")],
+            "10001": [_fill(instrument="PEPE-USDT", order_id="10001",
+                            trade_id="70001", side="buy", size="0.004",
+                            price="0.01", fee="-0.01")],
+        },
+    )
+    protection = DemoProtectionManager(client, restarted)
+
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "canceled"
+    assert result["accounting"]["accounting_complete"] is True
+    assert result["accounting"]["is_flat_by_fill_ledger"] is True
+
+    outcome = protection.finalize_position_if_flat(entry_id, accounting=result["accounting"])
+    assert outcome["released"] is True
+    assert outcome["reason"] == "verified_flat"
+    assert restarted.get_position_lock() is None
+    assert client.write_calls == []
+
+
+def test_restart_triggered_oco_canceled_never_resubmits(tmp_path):
+    # A canceled OCO is terminal: it can never be submitted again, even
+    # though the local state reached `canceled` through reconciliation.
+    db_path = str(tmp_path / "legacy-oco-triggered-canceled-noresubmit.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _canceled_oco_client()
+    protection = DemoProtectionManager(client, restarted)
+
+    assert protection.reconcile(entry_id)["status"] == "canceled"
+    with pytest.raises(ProtectionManagerError, match="never resubmit"):
+        protection.submit_reserved(entry_id)
+    assert client.write_calls == []
+    assert restarted.get_protection_intent(entry_id)["status"] == "canceled"
+
+
+def test_restart_canceled_oco_never_regresses_to_triggered(tmp_path):
+    # A locally canceled OCO is returned as-is, even when the exchange
+    # reports it live again: terminal state is never downgraded.
+    db_path = str(tmp_path / "legacy-oco-canceled-to-triggered.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "canceled")
+
+    restarted = StateStore(db_path)
+    client = _RecoveryProtectionClient(algo_rows=[
+        {"algoClOrdId": "NBPLEGACYOCO", "algoId": "9992",
+         "state": "effective", "ordIdList": ["20001"]}])
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "canceled"
+    assert client.write_calls == []
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+    assert len(restarted.list_exit_child_orders(entry_id)) == 1
+
+
+def test_restart_triggered_oco_canceled_never_returns_to_active(tmp_path):
+    # The opposite direction stays blocked: a triggered OCO cannot be
+    # moved back to `active` on a stale live read — contradictory evidence
+    # stays blocked for human resolution, with no writes and the lock held.
+    db_path = str(tmp_path / "legacy-oco-triggered-to-active.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _RecoveryProtectionClient(algo_rows=[
+        {"algoClOrdId": "NBPLEGACYOCO", "algoId": "9992", "state": "live"}])
+    protection = DemoProtectionManager(client, restarted)
+
+    with pytest.raises(ValueError, match="terminal OCO state"):
+        protection.reconcile(entry_id)
+    assert client.write_calls == []
+    assert restarted.get_protection_intent(entry_id)["status"] == "triggered"
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+    children = restarted.list_exit_child_orders(entry_id)
+    assert len(children) == 1
+    assert children[0]["exchange_order_id"] == "20001"
+
+
+def test_restart_partially_failed_oco_canceled_stays_blocked(tmp_path):
+    # Scope boundary, deliberately NOT changed by this package: a
+    # `partially_failed` OCO still cannot move to `canceled`. Only the
+    # auditor-named `triggered -> canceled` forward move is allowed;
+    # whether `partially_failed -> canceled` should also be allowed is a
+    # separate decision for the auditor, not smuggled in here.
+    db_path = str(tmp_path / "legacy-oco-partialfail-to-canceled.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "partially_failed")
+
+    restarted = StateStore(db_path)
+    client = _canceled_oco_client()
+    protection = DemoProtectionManager(client, restarted)
+
+    with pytest.raises(ValueError, match="terminal OCO state"):
+        protection.reconcile(entry_id)
+    assert client.write_calls == []
+    assert restarted.get_protection_intent(entry_id)["status"] == "partially_failed"
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+    children = restarted.list_exit_child_orders(entry_id)
+    assert len(children) == 1
+    assert children[0]["exchange_order_id"] == "20001"

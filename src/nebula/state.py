@@ -1382,11 +1382,19 @@ class StateStore:
             # M05-10: "triggered" may advance to "partially_failed" on fresh
             # exchange evidence — an OCO that already triggered can later
             # report a failed leg, and its child orders must stay
-            # reconcilable. Every other move out of triggered/partially_
-            # failed/canceled/failed is a regression and stays blocked
-            # (partially_failed is terminal: it never goes back to triggered
-            # or active, and canceled/failed never change at all).
-            if row["status"] == "triggered" and status not in {"triggered", "partially_failed"}:
+            # reconcilable. The same holds for "canceled": an OCO that
+            # already triggered can later be reported canceled, and
+            # refusing that move would leave reconcile unable to reach
+            # the child orders at all. Both moves are forward-only to a
+            # terminal state, on fresh exchange evidence; every other move
+            # out of triggered/partially_failed/canceled/failed is a
+            # regression and stays blocked (partially_failed is terminal:
+            # it never goes back to triggered or active, and
+            # canceled/failed never change at all). The alternative —
+            # reconciling children without recording the OCO's true
+            # terminal state — was rejected: it would leave a stale
+            # `triggered` intent that blocks every later reconcile.
+            if row["status"] == "triggered" and status not in {"triggered", "partially_failed", "canceled"}:
                 raise ValueError("Cannot regress or overwrite a terminal OCO state")
             if row["status"] in {"partially_failed", "canceled", "failed"} and status != row["status"]:
                 raise ValueError("Cannot regress or overwrite a terminal OCO state")
