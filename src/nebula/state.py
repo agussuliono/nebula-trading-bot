@@ -10,6 +10,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from .allowlist import ALLOWLIST_VERSION
+
 
 class _RestoreLockedConnection:
     """sqlite3 connection wrapper holding a shared restore lock.
@@ -152,6 +154,12 @@ class StateStore:
                 db.execute("ALTER TABLE intents ADD COLUMN position_client_order_id TEXT")
             if "risk_plan_json" not in columns:
                 db.execute("ALTER TABLE intents ADD COLUMN risk_plan_json TEXT")
+            # M05-11: bind each intent to the allowlist version in force
+            # when it was reserved. Additive migration; pre-existing rows
+            # keep NULL, which reads as "version unknown" — never as the
+            # current version.
+            if "allowlist_version" not in columns:
+                db.execute("ALTER TABLE intents ADD COLUMN allowlist_version TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS idx_intents_status ON intents(status)")
             db.execute("""CREATE TABLE IF NOT EXISTS order_snapshots (
                 client_order_id TEXT PRIMARY KEY REFERENCES intents(client_order_id),
@@ -345,8 +353,8 @@ class StateStore:
     def reserve_intent(self, client_order_id: str, instrument: str, candle_ts: int, side: str) -> bool:
         with self._connect() as db:
             cursor = db.execute(
-                "INSERT OR IGNORE INTO intents(client_order_id,instrument,candle_ts,side,status) VALUES(?,?,?,?, 'reserved')",
-                (client_order_id, instrument, candle_ts, side),
+                "INSERT OR IGNORE INTO intents(client_order_id,instrument,candle_ts,side,status,allowlist_version) VALUES(?,?,?,?, 'reserved',?)",
+                (client_order_id, instrument, candle_ts, side, ALLOWLIST_VERSION),
             )
             return cursor.rowcount == 1
 
@@ -455,6 +463,10 @@ class StateStore:
             encoded_plan = json.dumps({
                 "instrument": instrument,
                 **{key: str(value) for key, value in values.items()},
+                # M05-11: the persisted plan carries the allowlist version
+                # in force at approval, so the order stays traceable to
+                # the permission configuration that authorized it.
+                "allowlist_version": ALLOWLIST_VERSION,
             }, sort_keys=True, separators=(",", ":"))
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -466,8 +478,8 @@ class StateStore:
                 raise RuntimeError(f"Single-position slot is occupied by {lock['owner_client_order_id']} ({lock['instrument']})")
             db.execute("INSERT INTO position_lock(singleton,owner_client_order_id,instrument) VALUES(1,?,?)",
                        (client_order_id, instrument))
-            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,risk_plan_json) VALUES(?,?,?,?,'reserved',?)",
-                       (client_order_id, instrument, candle_ts, side, encoded_plan))
+            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,risk_plan_json,allowlist_version) VALUES(?,?,?,?,'reserved',?,?)",
+                       (client_order_id, instrument, candle_ts, side, encoded_plan, ALLOWLIST_VERSION))
             db.execute(
                 "INSERT INTO trade_episodes(trade_episode_id,entry_client_order_id,instrument,signal_key) VALUES(?,?,?,?)",
                 (str(uuid.uuid4()), client_order_id, instrument, signal_key),
@@ -698,8 +710,8 @@ class StateStore:
                 raise RuntimeError(
                     "Exit size exceeds the position's reconciled net inventory"
                 )
-            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,position_client_order_id) VALUES(?,?,?,?,'reserved',?)",
-                       (client_order_id, instrument, candle_ts, side, position_client_order_id))
+            db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,position_client_order_id,allowlist_version) VALUES(?,?,?,?,'reserved',?,?)",
+                       (client_order_id, instrument, candle_ts, side, position_client_order_id, ALLOWLIST_VERSION))
             return True
 
     def get_position_lock(self) -> dict[str, Any] | None:

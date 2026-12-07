@@ -33,12 +33,13 @@ class MarketCandidate:
 def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
                     max_spread_pct: float, min_volatility_pct: float,
                     max_volatility_pct: float, min_listing_age_days: int,
-                    min_data_points: int, allowlist=None, rejections=None) -> list[MarketCandidate]:
+                    min_data_points: int, rejections=None) -> list[MarketCandidate]:
     """Rank eligible candidates; the Demo asset allowlist applies first.
 
-    ``allowlist`` is a set of permitted base currencies (the canonical
-    Demo allowlist when omitted). Rejected instruments are appended to
-    ``rejections`` as AllowlistDecision objects when a list is given.
+    Only the canonical Demo allowlist is consulted (M05-12): there is no
+    caller-supplied override, so no production path can rank a wider or
+    different set. Rejected instruments are appended to ``rejections`` as
+    AllowlistDecision objects when a list is given.
     """
     thresholds = (min_quote_volume, max_spread_pct, min_volatility_pct, max_volatility_pct)
     if not all(math.isfinite(x) for x in thresholds):
@@ -55,7 +56,7 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
     for x in items:
         if not isinstance(x, MarketCandidate) or not SYMBOL_RE.fullmatch(str(x.inst_id)):
             continue
-        decision = check_allowlist(x.inst_id, stage="universe_rank", allowlist=allowlist)
+        decision = check_allowlist(x.inst_id, stage="universe_rank")
         if not decision.allowed:
             if rejections is not None:
                 rejections.append(decision)
@@ -81,14 +82,16 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
 
 
 def build_candidates(instruments: list[dict], tickers: list[dict], *, now_ms: int | None = None,
-                     max_ticker_age_ms: int = 30_000, allowlist=None,
+                     max_ticker_age_ms: int = 30_000,
                      rejections=None) -> list[MarketCandidate]:
     """Build live USDT Spot candidates from fresh, unambiguous OKX snapshots.
 
     The universe is Spot USDT live instruments intersected with the Demo
     asset allowlist: an instrument outside the allowlist never becomes a
-    candidate. Rejected instruments are appended to ``rejections`` as
-    AllowlistDecision objects when a list is given.
+    candidate. Only the canonical Demo allowlist is consulted (M05-12);
+    there is no caller-supplied override. Rejected instruments are
+    appended to ``rejections`` as AllowlistDecision objects when a list is
+    given.
     """
     if now_ms is None:
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -119,7 +122,7 @@ def build_candidates(instruments: list[dict], tickers: list[dict], *, now_ms: in
         inst_id = str(inst.get("instId") or "")
         if not SYMBOL_RE.fullmatch(inst_id) or len(instrument_groups.get(inst_id, [])) != 1:
             continue
-        decision = check_allowlist(inst_id, stage="universe", allowlist=allowlist)
+        decision = check_allowlist(inst_id, stage="universe")
         if not decision.allowed:
             if rejections is not None:
                 rejections.append(decision)

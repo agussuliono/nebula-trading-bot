@@ -1,5 +1,10 @@
 """Fail-closed order lifecycle coordinator for OKX Spot Demo."""
-from .allowlist import ALLOWLIST_VERSION, check_allowlist, record_allowlist_rejection
+from .allowlist import (
+    ALLOWLIST_VERSION,
+    AllowlistAuditError,
+    check_allowlist,
+    record_allowlist_rejection,
+)
 from .config import SafetyError
 from .exchange import OkxError
 from .instruments import SpotInstrument
@@ -41,7 +46,11 @@ class DemoOrderManager:
         # and the Settings order gate. This manager adds durable idempotency.
         # Final execution guard: the last check before any order path.
         # Deny-by-default — an asset outside the Demo allowlist can never
-        # reach the exchange, on either side. The rejection is audit-logged.
+        # reach the exchange, on either side. The rejection is audit-logged
+        # fail-closed (M05-08): if the audit write itself fails,
+        # AllowlistAuditError propagates instead of OrderManagerError, so
+        # the refusal is visible AND the missing audit record is visible.
+        # Either way no order is submitted and no intent is reserved.
         decision = check_allowlist(inst_id, stage="execution_guard")
         if not decision.allowed:
             record_allowlist_rejection(self.state, decision)
@@ -107,6 +116,10 @@ class DemoOrderManager:
                     "instrument": inst_id, "size": size, "entry_price": price,
                     "stop_loss": str(stop), "take_profit": str(target),
                     "risk_to_stop_quote": str(approved_risk),
+                    # M05-11: bind the plan to the allowlist version in force
+                    # when it was approved, so any later order can be traced
+                    # to the permission configuration that authorized it.
+                    "allowlist_version": ALLOWLIST_VERSION,
                 }
             except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
                 raise OrderManagerError("Approved risk amount or protective levels are invalid") from exc

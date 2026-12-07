@@ -9,7 +9,11 @@ from datetime import datetime, timezone
 import json
 import math
 
-from .allowlist import ALLOWLIST_VERSION, record_allowlist_rejection
+from .allowlist import (
+    ALLOWLIST_VERSION,
+    AllowlistAuditError,
+    record_allowlist_rejection,
+)
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
 from .scanner import (
@@ -207,8 +211,17 @@ class ReadOnlyRuntime:
             min_data_points=self.policy.min_data_points,
             rejections=allowlist_rejections,
         )
-        for decision in allowlist_rejections:
-            record_allowlist_rejection(self.state, decision)
+        # Fail-closed audit (M05-08): if a rejection cannot be written to
+        # the audit log, the cycle aborts without reporting success, so no
+        # status can claim the audit is complete when a rejection event
+        # was not persisted. No runtime_cycle_completed event is recorded.
+        try:
+            for decision in allowlist_rejections:
+                record_allowlist_rejection(self.state, decision)
+        except AllowlistAuditError as exc:
+            raise RuntimeErrorSafe(
+                "Allowlist rejection audit recording failed; cycle aborted"
+            ) from exc
         lock = self.state.get_position_lock()
         breaker_status = self.circuit_breaker.status(now=now) if self.circuit_breaker else None
         reports = []

@@ -2,10 +2,15 @@
 
 Covers the four enforced layers — universe, ranking, entry planner, and
 the final execution guard (order manager + exchange adapter) — plus the
-audit log and the restart-persistence property. All tests are offline;
-no order is ever sent to an exchange.
+fail-closed audit log (M05-08), the removed scanner override (M05-12),
+allowlist versioning on plans and intents (M05-11), restart/recovery
+behaviour for legacy state (M05-10), and the content/version pin. All
+tests are offline; no order is ever sent to an exchange.
 """
+import hashlib
+import inspect
 import json
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -18,6 +23,7 @@ from nebula.allowlist import (
     ALLOWLIST_VERSION,
     DEMO_ASSET_ALLOWLIST,
     DEMO_ALLOWLISTED_INSTRUMENTS,
+    AllowlistAuditError,
     AllowlistDecision,
     AllowlistError,
     base_ccy_of,
@@ -30,7 +36,8 @@ from nebula.allowlist import (
 from nebula.entry_plan import EntryPlanError, EntryPlanPolicy, build_entry_plan
 from nebula.instruments import SpotInstrument
 from nebula.orders import DemoOrderManager, OrderManagerError
-from nebula.runtime import ReadOnlyRuntime, RuntimePolicy
+from nebula.protection_manager import DemoProtectionManager
+from nebula.runtime import ReadOnlyRuntime, RuntimeErrorSafe, RuntimePolicy
 from nebula.scanner import MarketCandidate, build_candidates, rank_candidates
 from nebula.state import StateStore
 
@@ -219,6 +226,8 @@ def test_planner_builds_plan_for_allowlisted_asset():
     plan = build_entry_plan(**_plan_kwargs(instrument=_instrument("BTC-USDT", "BTC")))
     assert plan["instrument"] == "BTC-USDT"
     assert plan["orders_submitted"] == 0
+    # M05-11: the plan is bound to the allowlist version in force.
+    assert plan["allowlist_version"] == ALLOWLIST_VERSION
 
 
 @pytest.mark.parametrize("asset", FORBIDDEN_19)
@@ -374,6 +383,8 @@ def test_adapter_allows_allowlisted_asset():
 
 
 # --- Audit log --------------------------------------------------------------
+# M05-08: audit recording is fail-closed. A rejection whose audit write
+# fails must be a visible error, never a silent skip.
 
 def test_rejection_audit_log_records_symbol_stage_decision_reason(tmp_path):
     state = StateStore(str(tmp_path / "audit.db"))
@@ -381,8 +392,6 @@ def test_rejection_audit_log_records_symbol_stage_decision_reason(tmp_path):
     record_allowlist_rejection(state, decision)
     record_allowlist_rejection(
         state, check_allowlist("BTC-USDT", stage="execution_guard"))
-    record_allowlist_rejection(None, decision)
-    record_allowlist_rejection(SimpleNamespace(), decision)
     events = [e for e in state.list_events()
               if e["event_type"] == "allowlist_rejected"]
     assert len(events) == 1
@@ -391,6 +400,71 @@ def test_rejection_audit_log_records_symbol_stage_decision_reason(tmp_path):
         "decision": "rejected", "reason": "asset_not_in_demo_allowlist",
         "allowlist_version": ALLOWLIST_VERSION,
     }
+
+
+def test_rejection_audit_fails_closed_without_a_state_store():
+    decision = check_allowlist("PEPE-USDT", stage="execution_guard")
+    with pytest.raises(AllowlistAuditError, match="no state store"):
+        record_allowlist_rejection(None, decision)
+    with pytest.raises(AllowlistAuditError, match="no record_event"):
+        record_allowlist_rejection(SimpleNamespace(), decision)
+    # An allowed decision needs no audit record and stays silent.
+    record_allowlist_rejection(
+        None, check_allowlist("BTC-USDT", stage="execution_guard"))
+
+
+def test_rejection_audit_fails_closed_when_the_write_fails(tmp_path):
+    state = StateStore(str(tmp_path / "audit-fail.db"))
+
+    class _FailingStore:
+        def record_event(self, *args, **kwargs):
+            # Simulates an unwritable database at the storage boundary.
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    decision = check_allowlist("PEPE-USDT", stage="execution_guard")
+    with pytest.raises(AllowlistAuditError, match="audit write failed") as excinfo:
+        record_allowlist_rejection(_FailingStore(), decision)
+    assert isinstance(excinfo.value.__cause__, sqlite3.OperationalError)
+
+
+def test_manager_guard_audit_failure_is_visible_not_silent(tmp_path):
+    # The order is refused AND the missing audit record is visible: the
+    # caller gets AllowlistAuditError, not a plain refusal.
+    state = StateStore(str(tmp_path / "audit-fail-manager.db"))
+    client = _FakeOrderClient()
+    manager = DemoOrderManager(client, state)
+    manager.state.record_event = _raising_record_event
+    with pytest.raises(AllowlistAuditError, match="audit write failed"):
+        manager.submit_limit(
+            inst_id="PEPE-USDT", side="buy", size="0.01",
+            price="100", client_order_id="NB001", candle_ts=123)
+    assert client.place_calls == 0
+    assert manager.state.get_intent("NB001") is None
+
+
+def _raising_record_event(*args, **kwargs):
+    raise sqlite3.OperationalError("attempt to write a readonly database")
+
+
+def test_runtime_cycle_aborts_when_audit_recording_fails(tmp_path, monkeypatch):
+    # No cycle result and no runtime_cycle_completed event may claim the
+    # audit is complete when a rejection event was not persisted.
+    state = StateStore(str(tmp_path / "runtime-audit-fail.db"))
+    policy = RuntimePolicy(
+        bar="1H", candle_limit=100, max_symbols_to_analyze=30,
+        min_quote_volume=1_000_000, max_spread_pct=0.5,
+        min_volatility_pct=0.1, max_volatility_pct=5,
+        min_listing_age_days=30, min_data_points=51,
+        fast_ema=3, slow_ema=5)
+    clock = lambda: datetime.fromtimestamp(1_800_000_000, tz=timezone.utc)
+    runtime = ReadOnlyRuntime(
+        _FakePublicClient(FORBIDDEN_19 + ALLOWED_OVERLAP_8), state,
+        policy=policy, clock=clock)
+    monkeypatch.setattr(state, "record_event", _raising_record_event)
+    with pytest.raises(RuntimeErrorSafe, match="audit recording failed"):
+        runtime.run_once()
+    assert not [e for e in state.list_events(limit=100)
+                if e["event_type"] == "runtime_cycle_completed"]
 
 
 # --- Runtime integration ----------------------------------------------------
@@ -481,3 +555,172 @@ def test_allowlist_survives_fresh_process_and_ignores_environment(tmp_path):
     assert data["version"] == ALLOWLIST_VERSION
     assert data["assets"] == sorted(CANONICAL_20)
     assert data["type"] == "frozenset"
+
+# --- M05-12: no allowlist override in production code ---------------------
+
+def test_production_helpers_accept_no_allowlist_override():
+    # The canonical set is the only one. Tests that need a different set
+    # monkeypatch the module constant; no production caller may pass one.
+    for fn in (check_allowlist, require_allowlist, is_allowed_instrument,
+               build_candidates, rank_candidates):
+        assert "allowlist" not in inspect.signature(fn).parameters, fn.__name__
+
+
+# --- M05-11: allowlist version on plans and intents -----------------------
+
+def test_entry_plan_and_intents_carry_allowlist_version(tmp_path):
+    plan = build_entry_plan(**_plan_kwargs(instrument=_instrument("BTC-USDT", "BTC")))
+    assert plan["allowlist_version"] == ALLOWLIST_VERSION
+
+    state = StateStore(str(tmp_path / "versioned.db"))
+    risk_plan = {
+        "instrument": "BTC-USDT", "size": "0.01", "entry_price": "50000",
+        "stop_loss": "48000", "take_profit": "52000",
+        "risk_to_stop_quote": "20",
+    }
+    assert state.reserve_entry_intent("NBVER", "BTC-USDT", 123, "buy", risk_plan)
+    intent = state.get_intent("NBVER")
+    assert intent["allowlist_version"] == ALLOWLIST_VERSION
+    persisted = state.get_entry_risk_plan("NBVER")
+    assert persisted["allowlist_version"] == ALLOWLIST_VERSION
+    assert persisted["instrument"] == "BTC-USDT"
+
+    # A filled position can reserve an exit intent; it carries the same stamp.
+    state.update_intent("NBVER", "submitting")
+    state.update_intent("NBVER", "acknowledged", "10001")
+    state.update_intent("NBVER", "filled", "10001")
+    state.save_order_snapshot("NBVER", {
+        "ordId": "10001", "state": "filled", "sz": "0.01",
+        "accFillSz": "0.01", "avgPx": "50000",
+        "fee": "-0.01", "feeCcy": "USDT",
+    })
+    assert state.reserve_exit_intent(
+        "NBVEREXIT", "BTC-USDT", 200, "sell", "NBVER", size="0.005")
+    assert state.get_intent("NBVEREXIT")["allowlist_version"] == ALLOWLIST_VERSION
+
+
+def test_legacy_intent_without_allowlist_version_reads_as_unknown(tmp_path):
+    # Rows written before the migration have NULL: "version unknown",
+    # never silently presented as the current version.
+    db_path = str(tmp_path / "legacy-version.db")
+    state = StateStore(db_path)
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO intents(client_order_id,instrument,candle_ts,side,status)"
+            " VALUES(?,?,?,?,?)",
+            ("NBOLD", "BTC-USDT", 1, "buy", "reserved"),
+        )
+    assert state.get_intent("NBOLD")["allowlist_version"] is None
+
+
+# --- M05-10: restart / legacy-state recovery -------------------------------
+
+def _seed_legacy_pepe_position(store, entry_id="NBLEGACYPEPE"):
+    """A pre-allowlist filled PEPE position with a reserved OCO intent
+    and a legacy OCO child order — the exact state a restart must not
+    turn into a new order write."""
+    store.reserve_entry_intent(entry_id, "PEPE-USDT", 123, "buy")
+    store.update_intent(entry_id, "submitting")
+    store.update_intent(entry_id, "acknowledged", "10001")
+    store.update_intent(entry_id, "filled", "10001")
+    store.save_order_snapshot(entry_id, {
+        "ordId": "10001", "state": "filled", "sz": "0.01",
+        "accFillSz": "0.004", "avgPx": "0.01",
+        "fee": "-0.01", "feeCcy": "USDT",
+    })
+    store.reserve_protection_intent(
+        entry_client_order_id=entry_id, instrument="PEPE-USDT",
+        algo_client_order_id="NBPLEGACYOCO", filled_size="0.004",
+        take_profit="0.02", stop_loss="0.005",
+    )
+    store.save_exit_child_orders(entry_id, "PEPE-USDT", ["20001"])
+    return entry_id
+
+
+class _GuardedOcoClient:
+    """Protection client whose OCO placement IS the real adapter guard.
+
+    It deliberately has no ``settings`` attribute, so the protection
+    manager skips the live balance pre-check (which would need HTTP
+    reads) and goes straight to the production ``place_spot_oco_exit``.
+    """
+    def __init__(self, adapter):
+        self.place_spot_oco_exit = adapter.place_spot_oco_exit
+
+
+def test_restart_cannot_resubmit_legacy_forbidden_intent(tmp_path):
+    db_path = str(tmp_path / "legacy-restart.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    # A second legacy intent, still reserved (never submitted).
+    first.reserve_intent("NBLEGACYRESERVED", "PEPE-USDT", 124, "buy")
+
+    # "Restart": brand-new store and manager objects over the same file.
+    restarted = StateStore(db_path)
+    client = _FakeOrderClient()
+    manager = DemoOrderManager(client, restarted)
+
+    with pytest.raises(OrderManagerError, match="allowlist"):
+        manager.submit_limit(
+            inst_id="PEPE-USDT", side="buy", size="0.01",
+            price="0.01", client_order_id="NBNEW1", candle_ts=200)
+    assert client.place_calls == 0
+    assert restarted.get_intent("NBNEW1") is None
+
+    # The pre-restart reserved intent is reconciled locally only: marked
+    # rejected, never submitted, no exchange write of any kind.
+    outcome = manager.reconcile("NBLEGACYRESERVED")
+    assert outcome["status"] == "rejected"
+    assert client.place_calls == 0
+
+    # The filled legacy entry stays terminal; reconcile is a read-only no-op.
+    assert manager.reconcile(entry_id)["status"] == "filled"
+    assert client.place_calls == 0
+
+
+def test_restart_cannot_place_protective_oco_for_legacy_forbidden_position(tmp_path):
+    from nebula.exchange import OkxDemoClient
+    db_path = str(tmp_path / "legacy-oco.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+
+    # Restart with fresh objects over the same file; any HTTP attempt
+    # raises inside the recording session.
+    restarted = StateStore(db_path)
+    session = _RecordingSession()
+    adapter = OkxDemoClient(_enabled_settings(), session=session)
+    protection = DemoProtectionManager(_GuardedOcoClient(adapter), restarted)
+
+    with pytest.raises(AllowlistError, match="allowlist"):
+        protection.submit_reserved(entry_id)
+    assert session.calls == []
+    # The OCO intent is deferred back to reserved, never submitted.
+    assert restarted.get_protection_intent(entry_id)["status"] == "reserved"
+
+
+def test_cancel_still_works_for_legacy_forbidden_orders():
+    # Cancelling removes exposure; it is not a new order, so the
+    # allowlist guard deliberately does not apply to it.
+    from nebula.exchange import OkxDemoClient
+    session = _RecordingSession(
+        _Response({"code": "0", "msg": "", "data": [{"ordId": "10001", "sCode": "0"}]}),
+        _Response({"code": "0", "msg": "", "data": [{"algoId": "20001", "sCode": "0"}]}),
+    )
+    client = OkxDemoClient(_enabled_settings(), session=session)
+    assert client.cancel_order(inst_id="PEPE-USDT", order_id="10001")[0]["ordId"] == "10001"
+    assert client.cancel_algo_order(inst_id="PEPE-USDT", algo_id="20001")[0]["algoId"] == "20001"
+    assert len(session.calls) == 2
+
+
+# --- Version pin (auditor recommendation 3.3) -------------------------------
+
+def test_allowlist_content_and_version_are_pinned_together():
+    # The content hash and the version are pinned as one pair. Changing
+    # the set without updating this pin fails loudly; updating the pin
+    # means consciously choosing a new version for the changed set.
+    content = ",".join(sorted(DEMO_ASSET_ALLOWLIST))
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    assert (ALLOWLIST_VERSION, digest) == (
+        "2026-12-07-m05-v1",
+        "123d30f3b4207bc763f213a0eb4fd549e1b0462052191bfb0537734607be2dcd",
+    )

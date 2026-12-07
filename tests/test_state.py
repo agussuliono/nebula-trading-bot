@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from nebula.allowlist import ALLOWLIST_VERSION
 from nebula.state import StateStore
 
 
@@ -71,6 +72,8 @@ def test_entry_risk_plan_is_persisted_with_single_position_reservation(tmp_path)
         "stop_loss": "48000",
         "take_profit": "52000",
         "risk_to_stop_quote": "20",
+        # M05-11: the persisted plan carries the allowlist version.
+        "allowlist_version": ALLOWLIST_VERSION,
     }
 
     restarted = StateStore(str(tmp_path / "risk-plan.db"))

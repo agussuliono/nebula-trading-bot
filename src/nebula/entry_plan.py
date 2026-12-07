@@ -159,6 +159,7 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
     return {
         "instrument": instrument.inst_id,
         "signal_action": "buy",
+        "allowlist_version": ALLOWLIST_VERSION,
         "candle_closed": True,
         "candle_ts": last_ts,
         "atr": format(atr, "f"),
