@@ -36,7 +36,7 @@ from nebula.allowlist import (
 from nebula.entry_plan import EntryPlanError, EntryPlanPolicy, build_entry_plan
 from nebula.instruments import SpotInstrument
 from nebula.orders import DemoOrderManager, OrderManagerError
-from nebula.protection_manager import DemoProtectionManager
+from nebula.protection_manager import DemoProtectionManager, ProtectionManagerError
 from nebula.runtime import ReadOnlyRuntime, RuntimeErrorSafe, RuntimePolicy
 from nebula.scanner import MarketCandidate, build_candidates, rank_candidates
 from nebula.state import StateStore
@@ -724,3 +724,490 @@ def test_allowlist_content_and_version_are_pinned_together():
         "2026-12-07-m05-v1",
         "123d30f3b4207bc763f213a0eb4fd549e1b0462052191bfb0537734607be2dcd",
     )
+
+# --- M05-10: extended legacy recovery package ------------------------------
+# The auditor's re-audit (2026-12-07) left M05-10 PARTIALLY CLOSED: the
+# PEPE `reserved` scenario was proven, but six more legacy states were
+# not. Every test below simulates a restart with fresh manager/store
+# objects over the same state file, and asserts zero order writes
+# (place_calls / write_calls) unless the case is explicitly about a
+# permitted new order for a still-allowed asset.
+
+class _ReconcileOrderClient(_FakeOrderClient):
+    """Order client with configurable read responses; counts every write."""
+
+    def __init__(self, *, order_rows=None, order_by_id_rows=None, pending=None):
+        super().__init__()
+        self.order_rows = list(order_rows or [])
+        self.order_by_id_rows = order_by_id_rows
+        self.pending = list(pending or [])
+
+    def get_order(self, inst_id, client_order_id):
+        return [dict(row) for row in self.order_rows]
+
+    def get_order_by_id(self, inst_id, order_id):
+        rows = (self.order_by_id_rows if self.order_by_id_rows is not None
+                else self.order_rows)
+        return [dict(row) for row in rows]
+
+    def get_pending_orders(self, inst_type="SPOT"):
+        return list(self.pending)
+
+
+class _RecoveryProtectionClient:
+    """Protection client for restart tests: read-only except a loud write trap."""
+
+    def __init__(self, *, algo_rows=None, child_rows=None, fills=None):
+        self.algo_rows = list(algo_rows or [])
+        self.child_rows = {str(k): [dict(r) for r in v]
+                           for k, v in (child_rows or {}).items()}
+        self.fills = {str(k): [dict(f) for f in v]
+                      for k, v in (fills or {}).items()}
+        self.write_calls = []
+
+    def get_algo_order(self, algo_client_order_id):
+        return [dict(row) for row in self.algo_rows]
+
+    def get_order_by_id(self, inst_id, order_id):
+        return [dict(row) for row in self.child_rows.get(str(order_id), [])]
+
+    def get_fills_history(self, instrument, order_id, limit=100, after=None):
+        return [dict(f) for f in self.fills.get(str(order_id), [])]
+
+    def place_spot_oco_exit(self, **kwargs):
+        self.write_calls.append(kwargs)
+        raise AssertionError("recovery path must never place an OCO")
+
+
+def _fill(*, instrument, order_id, trade_id, side, size, price,
+          fee="0", fee_ccy="USDT"):
+    return {
+        "instId": instrument, "ordId": str(order_id), "tradeId": str(trade_id),
+        "side": side, "fillSz": size, "fillPx": price,
+        "fee": fee, "feeCcy": fee_ccy, "fillTime": "1800000000000",
+        "billId": str(trade_id), "instType": "SPOT",
+        "subType": "1" if side == "buy" else "2",
+        "tradeQuoteCcy": "USDT", "ts": "1800000000001",
+    }
+
+
+def _seed_legacy_pepe_entry(store, entry_id="NBLEGACYPEPE"):
+    """Pre-allowlist filled PEPE position with a reserved OCO intent
+    and NO child orders (the lock-retention seed for case 5)."""
+    store.reserve_entry_intent(entry_id, "PEPE-USDT", 123, "buy")
+    store.update_intent(entry_id, "submitting")
+    store.update_intent(entry_id, "acknowledged", "10001")
+    store.update_intent(entry_id, "filled", "10001")
+    store.save_order_snapshot(entry_id, {
+        "ordId": "10001", "state": "filled", "sz": "0.01",
+        "accFillSz": "0.004", "avgPx": "0.01",
+        "fee": "-0.01", "feeCcy": "USDT",
+    })
+    store.reserve_protection_intent(
+        entry_client_order_id=entry_id, instrument="PEPE-USDT",
+        algo_client_order_id="NBPLEGACYOCO", filled_size="0.004",
+        take_profit="0.02", stop_loss="0.005",
+    )
+    return entry_id
+
+
+def _insert_legacy_intent_null_version(db_path, client_order_id, instrument,
+                                       status, exchange_order_id=None):
+    """A row written before the allowlist migration: allowlist_version NULL."""
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO intents(client_order_id,instrument,candle_ts,side,"
+            "status,exchange_order_id) VALUES(?,?,?,?,?,?)",
+            (client_order_id, instrument, 1, "buy", status, exchange_order_id),
+        )
+
+
+# --- Case 1: legacy intent `submitting` after the process died -------------
+
+def test_restart_reconciles_legacy_submitting_without_resubmitting(tmp_path):
+    db_path = str(tmp_path / "legacy-submitting.db")
+    first = StateStore(db_path)
+    entry_id = "NBSUBMITPEPE"
+    first.reserve_entry_intent(entry_id, "PEPE-USDT", 123, "buy")
+    first.update_intent(entry_id, "submitting")
+
+    restarted = StateStore(db_path)
+    client = _ReconcileOrderClient()
+    manager = DemoOrderManager(client, restarted)
+
+    # No order is found on the exchange: the intent stays blocked, and the
+    # blocked intent keeps the single-position slot (fail-closed).
+    outcome = manager.reconcile(entry_id)
+    assert outcome["status"] == "submission_unknown"
+    assert client.place_calls == 0
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+    # A fresh client_order_id for the same forbidden asset is still refused.
+    with pytest.raises(OrderManagerError, match="allowlist"):
+        manager.submit_limit(
+            inst_id="PEPE-USDT", side="buy", size="0.01", price="0.01",
+            client_order_id="NBNEW2", candle_ts=200)
+    assert client.place_calls == 0
+
+
+def test_restart_reconciles_legacy_submitting_found_live_on_exchange(tmp_path):
+    db_path = str(tmp_path / "legacy-submitting-live.db")
+    first = StateStore(db_path)
+    entry_id = "NBSUBMITPEPE"
+    first.reserve_entry_intent(entry_id, "PEPE-USDT", 123, "buy")
+    first.update_intent(entry_id, "submitting")
+
+    restarted = StateStore(db_path)
+    live = {"clOrdId": entry_id, "ordId": "10001", "state": "live",
+            "sz": "0.01", "accFillSz": "0", "avgPx": "0.01",
+            "fee": "0", "feeCcy": "USDT"}
+    client = _ReconcileOrderClient(order_rows=[live])
+    manager = DemoOrderManager(client, restarted)
+
+    outcome = manager.reconcile(entry_id)
+    assert outcome["status"] == "live"
+    assert outcome["exchange_order_id"] == "10001"
+    assert restarted.get_order_snapshot(entry_id)["exchange_state"] == "live"
+    assert client.place_calls == 0
+
+
+def test_restart_never_resubmits_same_client_order_id(tmp_path):
+    # A client_order_id is never reused: submitting the same id again is a
+    # duplicate error, not a second order — even for an allowed asset.
+    db_path = str(tmp_path / "legacy-same-id.db")
+    first = StateStore(db_path)
+    entry_id = "NBSAMEID"
+    first.reserve_entry_intent(entry_id, "BTC-USDT", 123, "buy")
+    first.update_intent(entry_id, "submitting")
+
+    restarted = StateStore(db_path)
+    client = _FakeOrderClient()
+    manager = DemoOrderManager(client, restarted)
+
+    with pytest.raises(OrderManagerError, match="Duplicate or previously attempted"):
+        manager.submit_limit(
+            inst_id="BTC-USDT", side="buy", size="0.01", price="50000",
+            client_order_id=entry_id, candle_ts=123)
+    assert client.place_calls == 0
+    assert restarted.get_intent(entry_id)["status"] == "submitting"
+
+
+# --- Case 2: legacy intent `acknowledged`, exchange status unreconciled ----
+
+def test_restart_reconciles_legacy_acknowledged_without_new_order(tmp_path):
+    db_path = str(tmp_path / "legacy-ack.db")
+    first = StateStore(db_path)
+    entry_id = "NBACKPEPE"
+    first.reserve_entry_intent(entry_id, "PEPE-USDT", 123, "buy")
+    first.update_intent(entry_id, "submitting")
+    first.update_intent(entry_id, "acknowledged", "10001")
+
+    restarted = StateStore(db_path)
+    live = {"clOrdId": entry_id, "ordId": "10001", "state": "live",
+            "sz": "0.01", "accFillSz": "0", "avgPx": "0.01",
+            "fee": "0", "feeCcy": "USDT"}
+    client = _ReconcileOrderClient(order_by_id_rows=[live])
+    manager = DemoOrderManager(client, restarted)
+
+    outcome = manager.reconcile(entry_id)
+    assert outcome["status"] == "live"
+    assert outcome["exchange_order_id"] == "10001"
+    assert restarted.get_order_snapshot(entry_id)["exchange_state"] == "live"
+    assert client.place_calls == 0
+
+
+def test_restart_legacy_acknowledged_missing_stays_blocked(tmp_path):
+    db_path = str(tmp_path / "legacy-ack-missing.db")
+    first = StateStore(db_path)
+    entry_id = "NBACKPEPE"
+    first.reserve_entry_intent(entry_id, "PEPE-USDT", 123, "buy")
+    first.update_intent(entry_id, "submitting")
+    first.update_intent(entry_id, "acknowledged", "10001")
+
+    restarted = StateStore(db_path)
+    client = _ReconcileOrderClient()
+    manager = DemoOrderManager(client, restarted)
+
+    outcome = manager.reconcile(entry_id)
+    assert outcome["status"] == "submission_unknown"
+    assert client.place_calls == 0
+
+
+# --- Case 3: legacy protection intent `submission_unknown` -----------------
+
+def test_restart_submission_unknown_oco_never_resubmits(tmp_path):
+    db_path = str(tmp_path / "legacy-oco-unknown.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "submission_unknown")
+
+    restarted = StateStore(db_path)
+    client = _RecoveryProtectionClient(algo_rows=[])
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "submission_unknown"
+    assert client.write_calls == []
+
+    with pytest.raises(ProtectionManagerError, match="never resubmit"):
+        protection.submit_reserved(entry_id)
+    assert client.write_calls == []
+    assert restarted.get_protection_intent(entry_id)["status"] == "submission_unknown"
+
+
+def test_restart_submission_unknown_oco_recovers_when_found_live(tmp_path):
+    db_path = str(tmp_path / "legacy-oco-unknown-live.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "submission_unknown")
+
+    restarted = StateStore(db_path)
+    client = _RecoveryProtectionClient(algo_rows=[
+        {"algoClOrdId": "NBPLEGACYOCO", "algoId": "9993", "state": "live"}])
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "active"
+    assert result["exchange_algo_id"] == "9993"
+    assert client.write_calls == []
+
+
+# --- Case 4: legacy partial OCO with child orders formed -------------------
+
+def _partial_oco_client(*, algo_state, algo_id="9992"):
+    return _RecoveryProtectionClient(
+        algo_rows=[{"algoClOrdId": "NBPLEGACYOCO", "algoId": algo_id,
+                    "state": algo_state, "ordIdList": ["20001"]}],
+        child_rows={"20001": [{"ordId": "20001", "state": "filled",
+                               "sz": "0.004", "accFillSz": "0.004",
+                               "avgPx": "0.02", "fee": "0", "feeCcy": "USDT"}]},
+        fills={
+            "20001": [_fill(instrument="PEPE-USDT", order_id="20001",
+                            trade_id="80001", side="sell", size="0.004",
+                            price="0.02")],
+            "10001": [_fill(instrument="PEPE-USDT", order_id="10001",
+                            trade_id="70001", side="buy", size="0.004",
+                            price="0.01", fee="-0.01")],
+        },
+    )
+
+
+def _assert_partial_oco_reconciled(restarted, client, result, expected_status):
+    assert result["status"] == expected_status
+    assert result["position_lock_retained"] is True
+    assert len(result["child_orders"]) == 1
+    assert result["child_orders"][0]["state"] == "filled"
+    assert result["child_orders"][0]["cumulative_fill_size"] == "0.004"
+    assert result["accounting"]["accounting_complete"] is True
+    assert client.write_calls == []
+    assert restarted.get_position_lock()["owner_client_order_id"] == "NBLEGACYPEPE"
+
+
+def test_restart_partially_failed_oco_reconciles_children_without_new_writes(tmp_path):
+    db_path = str(tmp_path / "legacy-oco-partial-fail.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "partially_failed")
+
+    restarted = StateStore(db_path)
+    client = _partial_oco_client(algo_state="partially_failed")
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    _assert_partial_oco_reconciled(restarted, client, result, "partially_failed")
+
+    # Reconciling again is idempotent: no duplicate children, no writes.
+    again = protection.reconcile(entry_id)
+    assert again["status"] == "partially_failed"
+    assert len(restarted.list_exit_child_orders(entry_id)) == 1
+    assert client.write_calls == []
+
+
+def test_restart_partially_effective_oco_reconciles_children_without_new_writes(tmp_path):
+    db_path = str(tmp_path / "legacy-oco-partial-effective.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _partial_oco_client(algo_state="partially_effective")
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    _assert_partial_oco_reconciled(restarted, client, result, "triggered")
+
+
+def test_restart_oco_moves_laterally_between_triggered_and_partially_failed(tmp_path):
+    # Local state says the OCO already triggered; fresh exchange evidence
+    # says a leg failed. The lateral move must not block child reconciliation.
+    db_path = str(tmp_path / "legacy-oco-triggered-to-failed.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _partial_oco_client(algo_state="partially_failed")
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    _assert_partial_oco_reconciled(restarted, client, result, "partially_failed")
+
+
+def test_restart_partially_failed_oco_never_regresses_to_triggered(tmp_path):
+    # The opposite direction is deliberately BLOCKED: partially_failed is
+    # terminal (pinned by test_partially_failed_protection_state_cannot_be_
+    # resubmitted_or_regressed). Exchange evidence that contradicts a
+    # terminal local state stays blocked for human resolution: no writes,
+    # no downgrade, the lock stays held, and the child rows stay intact.
+    db_path = str(tmp_path / "legacy-oco-failed-to-triggered.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "partially_failed")
+
+    restarted = StateStore(db_path)
+    client = _partial_oco_client(algo_state="partially_effective")
+    protection = DemoProtectionManager(client, restarted)
+
+    with pytest.raises(ValueError, match="terminal OCO state"):
+        protection.reconcile(entry_id)
+    assert client.write_calls == []
+    assert restarted.get_protection_intent(entry_id)["status"] == "partially_failed"
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+    children = restarted.list_exit_child_orders(entry_id)
+    assert len(children) == 1
+    assert children[0]["exchange_order_id"] == "20001"
+
+
+def test_restart_submission_unknown_oco_partially_failed_reconciles_children(tmp_path):
+    # The most realistic legacy partial case: the OCO placement outcome was
+    # unknown, and on restart the exchange reports it partially failed with
+    # a child order already formed. Children must be reconciled, no new write.
+    db_path = str(tmp_path / "legacy-oco-unknown-partial.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_position(first)
+    first.update_protection_intent(entry_id, "submission_unknown")
+
+    restarted = StateStore(db_path)
+    client = _partial_oco_client(algo_state="partially_failed")
+    protection = DemoProtectionManager(client, restarted)
+
+    result = protection.reconcile(entry_id)
+    _assert_partial_oco_reconciled(restarted, client, result, "partially_failed")
+
+
+# --- Case 5: legacy position lock is never released by reconciliation ------
+
+@pytest.mark.parametrize("status,algo_state", [
+    ("reserved", None),
+    ("submitting", None),
+    ("submission_unknown", None),
+    ("active", "live"),
+    ("triggered", "effective"),
+    ("partially_failed", "partially_failed"),
+])
+def test_restart_position_lock_survives_protection_reconcile(tmp_path, status, algo_state):
+    db_path = str(tmp_path / f"legacy-lock-{status}.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_entry(first)
+    if status != "reserved":
+        # "reserved" is the initial state; update_protection_intent has no
+        # reserved target.
+        first.update_protection_intent(entry_id, status)
+
+    restarted = StateStore(db_path)
+    algo_rows = [] if algo_state is None else [
+        {"algoClOrdId": "NBPLEGACYOCO", "algoId": "9994", "state": algo_state,
+         "ordIdList": []}]
+    client = _RecoveryProtectionClient(algo_rows=algo_rows)
+    protection = DemoProtectionManager(client, restarted)
+
+    protection.reconcile(entry_id)
+    assert client.write_calls == []
+    lock = restarted.get_position_lock()
+    assert lock is not None
+    assert lock["owner_client_order_id"] == entry_id
+
+    # The filled entry itself reconciles as a no-op; the lock is untouched.
+    manager = DemoOrderManager(_FakeOrderClient(), restarted)
+    assert manager.reconcile(entry_id)["status"] == "filled"
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+
+def test_finalize_refuses_to_release_lock_while_exit_unresolved(tmp_path):
+    db_path = str(tmp_path / "legacy-lock-finalize.db")
+    first = StateStore(db_path)
+    entry_id = _seed_legacy_pepe_entry(first)
+    first.update_protection_intent(entry_id, "triggered")
+
+    restarted = StateStore(db_path)
+    client = _RecoveryProtectionClient(algo_rows=[
+        {"algoClOrdId": "NBPLEGACYOCO", "algoId": "9994", "state": "effective",
+         "ordIdList": []}])
+    protection = DemoProtectionManager(client, restarted)
+    result = protection.reconcile(entry_id)
+    assert result["status"] == "triggered"
+
+    outcome = protection.finalize_position_if_flat(
+        entry_id, accounting={"accounting_complete": False,
+                              "is_flat_by_fill_ledger": False})
+    assert outcome["released"] is False
+    assert restarted.get_position_lock()["owner_client_order_id"] == entry_id
+
+
+# --- Case 6: legacy asset with NULL allowlist_version ----------------------
+
+def test_legacy_allowed_asset_with_null_version_follows_current_allowlist(tmp_path):
+    db_path = str(tmp_path / "legacy-null-btc.db")
+    first = StateStore(db_path)
+    _insert_legacy_intent_null_version(
+        db_path, "NBOLDACK", "BTC-USDT", "acknowledged", "10001")
+    assert first.get_intent("NBOLDACK")["allowlist_version"] is None
+
+    restarted = StateStore(db_path)
+    live = {"clOrdId": "NBOLDACK", "ordId": "10001", "state": "live",
+            "sz": "0.01", "accFillSz": "0", "avgPx": "50000",
+            "fee": "0", "feeCcy": "USDT"}
+    client = _ReconcileOrderClient(order_by_id_rows=[live])
+    manager = DemoOrderManager(client, restarted)
+
+    outcome = manager.reconcile("NBOLDACK")
+    assert outcome["status"] == "live"
+    # Reconciliation never backfills a historical version: NULL stays "unknown".
+    assert restarted.get_intent("NBOLDACK")["allowlist_version"] is None
+    assert client.place_calls == 0
+
+    # A new order for the still-allowed asset is judged by the CURRENT
+    # allowlist, not by the legacy row's missing version.
+    result = manager.submit_limit(
+        inst_id="BTC-USDT", side="buy", size="0.01", price="50000",
+        client_order_id="NBNEWBTC", candle_ts=200)
+    assert result["status"] == "acknowledged"
+    assert client.place_calls == 1
+    assert restarted.get_intent("NBNEWBTC")["allowlist_version"] == ALLOWLIST_VERSION
+
+
+def test_legacy_forbidden_asset_with_null_version_still_refused(tmp_path):
+    db_path = str(tmp_path / "legacy-null-pepe.db")
+    first = StateStore(db_path)
+    _insert_legacy_intent_null_version(
+        db_path, "NBOLDPEPE", "PEPE-USDT", "acknowledged", "10001")
+    assert first.get_intent("NBOLDPEPE")["allowlist_version"] is None
+
+    restarted = StateStore(db_path)
+    client = _ReconcileOrderClient()
+    manager = DemoOrderManager(client, restarted)
+
+    # The missing version is not a permission: a new PEPE order is refused
+    # by the current allowlist.
+    with pytest.raises(OrderManagerError, match="allowlist"):
+        manager.submit_limit(
+            inst_id="PEPE-USDT", side="buy", size="0.01", price="0.01",
+            client_order_id="NBNEWPEPE", candle_ts=200)
+    assert client.place_calls == 0
+
+    # Read-only reconciliation of the legacy intent still works and stays
+    # blocked without any order write.
+    outcome = manager.reconcile("NBOLDPEPE")
+    assert outcome["status"] == "submission_unknown"
+    assert restarted.get_intent("NBOLDPEPE")["allowlist_version"] is None
+    assert client.place_calls == 0

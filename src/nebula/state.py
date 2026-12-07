@@ -362,7 +362,18 @@ class StateStore:
         """Apply only forward, evidence-compatible order-intent transitions."""
         allowed = {
             "reserved": {"submitting", "rejected"},
-            "submitting": {"acknowledged", "submission_unknown", "rejected"},
+            # M05-10: a `submitting` intent may be found live/filled/canceled
+            # after the process died between exchange acceptance and the local
+            # acknowledgement. Reconcile queries the exchange for it exactly
+            # like for `acknowledged`/`submission_unknown`, so the same
+            # exchange-evidence states are reachable; the no-resubmit rule
+            # lives in the order manager (client_order_id uniqueness), not
+            # in this transition table.
+            "submitting": {
+                "acknowledged", "submission_unknown", "live",
+                "partially_filled", "filled", "canceled", "mmp_canceled",
+                "rejected",
+            },
             "submission_unknown": {
                 "submission_unknown", "acknowledged", "live", "partially_filled",
                 "filled", "canceled", "mmp_canceled", "rejected",
@@ -1368,7 +1379,16 @@ class StateStore:
             # move a triggered/canceled/failed intent back into an earlier state.
             if row["status"] in {"active", "triggered", "partially_failed", "canceled", "failed"} and status in {"submitting", "submission_unknown"}:
                 raise ValueError("Cannot resubmit a terminal or active OCO intent")
-            if row["status"] in {"triggered", "partially_failed", "canceled", "failed"} and status != row["status"]:
+            # M05-10: "triggered" may advance to "partially_failed" on fresh
+            # exchange evidence — an OCO that already triggered can later
+            # report a failed leg, and its child orders must stay
+            # reconcilable. Every other move out of triggered/partially_
+            # failed/canceled/failed is a regression and stays blocked
+            # (partially_failed is terminal: it never goes back to triggered
+            # or active, and canceled/failed never change at all).
+            if row["status"] == "triggered" and status not in {"triggered", "partially_failed"}:
+                raise ValueError("Cannot regress or overwrite a terminal OCO state")
+            if row["status"] in {"partially_failed", "canceled", "failed"} and status != row["status"]:
                 raise ValueError("Cannot regress or overwrite a terminal OCO state")
             db.execute("""UPDATE protection_intents SET status=?,
                 exchange_algo_id=COALESCE(?,exchange_algo_id),last_error_type=?,updated_at=CURRENT_TIMESTAMP
