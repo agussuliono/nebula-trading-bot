@@ -1,0 +1,483 @@
+"""Demo asset allowlist (M-05): one source of truth, deny-by-default.
+
+Covers the four enforced layers — universe, ranking, entry planner, and
+the final execution guard (order manager + exchange adapter) — plus the
+audit log and the restart-persistence property. All tests are offline;
+no order is ever sent to an exchange.
+"""
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from nebula.allowlist import (
+    ALLOWLIST_VERSION,
+    DEMO_ASSET_ALLOWLIST,
+    DEMO_ALLOWLISTED_INSTRUMENTS,
+    AllowlistDecision,
+    AllowlistError,
+    base_ccy_of,
+    check_allowlist,
+    is_allowed_asset,
+    is_allowed_instrument,
+    record_allowlist_rejection,
+    require_allowlist,
+)
+from nebula.entry_plan import EntryPlanError, EntryPlanPolicy, build_entry_plan
+from nebula.instruments import SpotInstrument
+from nebula.orders import DemoOrderManager, OrderManagerError
+from nebula.runtime import ReadOnlyRuntime, RuntimePolicy
+from nebula.scanner import MarketCandidate, build_candidates, rank_candidates
+from nebula.state import StateStore
+
+# The 20 assets the Demo API key permits, as set by the bot owner.
+CANONICAL_20 = {
+    "BTC", "ETH", "BNB", "XRP", "SOL", "TRX", "HYPE", "DOGE", "XMR", "LINK",
+    "ADA", "XLM", "BCH", "NEAR", "LTC", "CC", "AVAX", "UNI", "XAUT", "SUI",
+}
+
+# The 19 runtime-eligible assets the Demo key does NOT permit (M-05 finding).
+FORBIDDEN_19 = [
+    "BETH", "COMP", "FET", "FLOKI", "HBAR", "ICP", "INJ", "OKB", "ONDO",
+    "ONT", "OP", "PEPE", "RSR", "SHIB", "STETH", "SUSHI", "THETA", "WLD",
+    "XMU",
+]
+
+# The 8 assets in the intersection of runtime-eligible 27 and the key's 20.
+ALLOWED_OVERLAP_8 = ["ADA", "BTC", "DOGE", "ETH", "LTC", "NEAR", "SOL", "XRP"]
+
+
+# --- Canonical list -------------------------------------------------------
+
+def test_canonical_allowlist_is_exactly_the_20_key_assets():
+    assert DEMO_ASSET_ALLOWLIST == frozenset(CANONICAL_20)
+    assert len(DEMO_ASSET_ALLOWLIST) == 20
+    assert DEMO_ALLOWLISTED_INSTRUMENTS == {f"{a}-USDT" for a in CANONICAL_20}
+    assert len(DEMO_ALLOWLISTED_INSTRUMENTS) == 20
+    assert ALLOWLIST_VERSION == "2026-12-07-m05-v1"
+
+
+def test_allowlist_is_immutable():
+    assert isinstance(DEMO_ASSET_ALLOWLIST, frozenset)
+    with pytest.raises(AttributeError):
+        DEMO_ASSET_ALLOWLIST.add("PEPE")
+
+
+def test_check_allowlist_decisions_carry_symbol_stage_decision_reason_version():
+    allowed = check_allowlist("BTC-USDT", stage="universe")
+    assert allowed == AllowlistDecision(
+        "BTC-USDT", "universe", True, "allowed", ALLOWLIST_VERSION)
+    assert allowed.as_audit_details() == {
+        "instrument": "BTC-USDT", "stage": "universe", "decision": "allowed",
+        "reason": "allowed", "allowlist_version": ALLOWLIST_VERSION,
+    }
+
+    forbidden = check_allowlist("PEPE-USDT", stage="execution_guard")
+    assert forbidden.allowed is False
+    assert forbidden.reason == "asset_not_in_demo_allowlist"
+    assert forbidden.allowlist_version == ALLOWLIST_VERSION
+
+    for bad in ("BTC-USDC", "btc-usdt", "BTCUSDT", "", "X-USDT", None, 123):
+        decision = check_allowlist(bad, stage="universe")
+        assert decision.allowed is False
+        assert decision.reason == "instrument_malformed"
+
+
+def test_base_ccy_and_asset_predicates():
+    assert base_ccy_of("XLM-USDT") == "XLM"
+    assert base_ccy_of("BTC-USDC") is None
+    assert base_ccy_of("not-an-instrument") is None
+    assert is_allowed_asset("XLM") is True
+    assert is_allowed_asset("PEPE") is False
+    assert is_allowed_instrument("XLM-USDT") is True
+    assert is_allowed_instrument("PEPE-USDT") is False
+
+
+def test_require_allowlist_raises_only_for_rejected():
+    require_allowlist("BTC-USDT", stage="execution_guard")
+    with pytest.raises(AllowlistError, match="allowlist"):
+        require_allowlist("PEPE-USDT", stage="execution_guard")
+
+
+# --- Layer 1: universe builder --------------------------------------------
+
+def _live_feed(*, assets):
+    now_ms = 1_800_000_000_000
+    instruments, tickers = [], []
+    for asset in assets:
+        inst_id = f"{asset}-USDT"
+        instruments.append({
+            "instId": inst_id, "instType": "SPOT", "baseCcy": asset,
+            "quoteCcy": "USDT", "tickSz": "0.1", "lotSz": "0.001",
+            "minSz": "0.001", "state": "live", "listTime": "1600000000000",
+        })
+        tickers.append({
+            "instId": inst_id, "bidPx": "99", "askPx": "99.1",
+            "volCcy24h": "5000000", "bidSz": "100", "askSz": "100",
+            "ts": str(now_ms - 1000),
+        })
+    return instruments, tickers, now_ms
+
+
+def test_universe_rejects_all_19_forbidden_assets():
+    instruments, tickers, now_ms = _live_feed(
+        assets=FORBIDDEN_19 + ALLOWED_OVERLAP_8)
+    rejections = []
+    got = build_candidates(instruments, tickers, now_ms=now_ms,
+                           rejections=rejections)
+    assert {c.inst_id for c in got} == {f"{a}-USDT" for a in ALLOWED_OVERLAP_8}
+    assert len(rejections) == len(FORBIDDEN_19)
+    assert {d.instrument for d in rejections} == {
+        f"{a}-USDT" for a in FORBIDDEN_19}
+    assert all(d.stage == "universe" for d in rejections)
+    assert all(d.allowed is False for d in rejections)
+    assert all(d.reason == "asset_not_in_demo_allowlist" for d in rejections)
+    assert all(d.allowlist_version == ALLOWLIST_VERSION for d in rejections)
+
+
+def test_universe_ignores_malformed_and_non_usdt_instruments_before_allowlist():
+    # Shape validation (SYMBOL_RE) rejects these before the allowlist stage,
+    # so they produce no candidate and no allowlist rejection record.
+    instruments = [
+        {"instId": "BTC-USDC", "state": "live", "quoteCcy": "USDC",
+         "listTime": "1000"},
+        {"instId": "btc-usdt", "state": "live", "quoteCcy": "USDT",
+         "listTime": "1000"},
+    ]
+    tickers = [
+        {"instId": "BTC-USDC", "bidPx": "99", "askPx": "101", "bidSz": "10",
+         "askSz": "10", "volCcy24h": "100000", "ts": str(86_400_000 * 10 - 1000)},
+        {"instId": "btc-usdt", "bidPx": "99", "askPx": "101", "bidSz": "10",
+         "askSz": "10", "volCcy24h": "100000", "ts": str(86_400_000 * 10 - 1000)},
+    ]
+    rejections = []
+    got = build_candidates(instruments, tickers, now_ms=86_400_000 * 10,
+                           rejections=rejections)
+    assert got == []
+    assert rejections == []
+
+
+# --- Layer 1b: ranking -----------------------------------------------------
+
+def test_ranking_rejects_all_19_forbidden_assets():
+    items = [
+        MarketCandidate(f"{a}-USDT", 1000, 0.1, 1.0, 100, 80)
+        for a in FORBIDDEN_19 + ALLOWED_OVERLAP_8
+    ]
+    rejections = []
+    got = rank_candidates(
+        items, min_quote_volume=100, max_spread_pct=0.5,
+        min_volatility_pct=0.2, max_volatility_pct=3,
+        min_listing_age_days=30, min_data_points=50, rejections=rejections)
+    assert {c.inst_id for c in got} == {f"{a}-USDT" for a in ALLOWED_OVERLAP_8}
+    assert {d.instrument for d in rejections} == {
+        f"{a}-USDT" for a in FORBIDDEN_19}
+    assert all(d.stage == "universe_rank" for d in rejections)
+
+
+# --- Layer 2: entry planner -----------------------------------------------
+
+BAR_MS = 3_600_000
+BASE_TS = 1_700_000_000_000
+
+
+def _instrument(inst_id, base_ccy):
+    return SpotInstrument(
+        inst_id=inst_id, base_ccy=base_ccy, quote_ccy="USDT",
+        tick_size=Decimal("0.1"), lot_size=Decimal("0.001"),
+        min_size=Decimal("0.001"), state="live",
+    )
+
+
+def _candles():
+    rows = []
+    for index, close in enumerate((100, 101, 102)):
+        ts = BASE_TS + index * BAR_MS
+        rows.append([str(ts), str(close), str(close + 2), str(close - 2),
+                     str(close), "10", "1000", "1000", "1"])
+    return list(reversed(rows))
+
+
+def _plan_kwargs(*, instrument):
+    return dict(
+        candles=_candles(),
+        signal=SimpleNamespace(action="buy", candle_ts=BASE_TS + 2 * BAR_MS),
+        entry_price="110.0", instrument=instrument,
+        policy=EntryPlanPolicy(
+            risk_budget_quote="10", max_notional_quote="1000", atr_period=2,
+            stop_atr_multiple="2", reward_risk="2", fee_bps="10",
+            slippage_bps="10"),
+        now_ms=BASE_TS + 3 * BAR_MS, bar_ms=BAR_MS,
+    )
+
+
+def test_planner_builds_plan_for_allowlisted_asset():
+    plan = build_entry_plan(**_plan_kwargs(instrument=_instrument("BTC-USDT", "BTC")))
+    assert plan["instrument"] == "BTC-USDT"
+    assert plan["orders_submitted"] == 0
+
+
+@pytest.mark.parametrize("asset", FORBIDDEN_19)
+def test_planner_rejects_all_19_forbidden_assets(asset):
+    with pytest.raises(EntryPlanError, match="allowlist"):
+        build_entry_plan(**_plan_kwargs(
+            instrument=_instrument(f"{asset}-USDT", asset)))
+
+
+# --- Layer 3: final execution guard (order manager) ------------------------
+
+class _FakeOrderClient:
+    def __init__(self):
+        self.place_calls = 0
+        self.last_order = None
+
+    def get_spot_instrument(self, inst_id):
+        return {"instType": "SPOT", "instId": inst_id,
+                "baseCcy": inst_id.split("-")[0], "quoteCcy": "USDT",
+                "tickSz": "0.1", "lotSz": "0.001", "minSz": "0.001",
+                "state": "live"}
+
+    def place_spot_limit(self, **kwargs):
+        self.place_calls += 1
+        self.last_order = kwargs
+        return [{"ordId": "123"}]
+
+    def get_order(self, inst_id, client_order_id):
+        return []
+
+    def get_pending_orders(self, inst_type="SPOT"):
+        return []
+
+
+def _manager(tmp_path, client):
+    return DemoOrderManager(client, StateStore(str(tmp_path / "state.db")))
+
+
+def test_guard_rejects_all_19_forbidden_assets_without_touching_exchange(tmp_path):
+    client = _FakeOrderClient()
+    manager = _manager(tmp_path, client)
+    for index, asset in enumerate(FORBIDDEN_19):
+        with pytest.raises(OrderManagerError, match="allowlist"):
+            manager.submit_limit(
+                inst_id=f"{asset}-USDT", side="buy", size="0.01",
+                price="100", client_order_id=f"NB{index:03d}", candle_ts=123)
+    assert client.place_calls == 0
+    assert manager.state.get_intent("NB000") is None
+    events = [e for e in manager.state.list_events(limit=100)
+              if e["event_type"] == "allowlist_rejected"]
+    assert len(events) == len(FORBIDDEN_19)
+    assert {e["details"]["instrument"] for e in events} == {
+        f"{a}-USDT" for a in FORBIDDEN_19}
+    assert all(e["details"]["stage"] == "execution_guard" for e in events)
+    assert all(e["details"]["decision"] == "rejected" for e in events)
+    assert all(e["details"]["reason"] == "asset_not_in_demo_allowlist"
+               for e in events)
+    assert all(e["details"]["allowlist_version"] == ALLOWLIST_VERSION
+               for e in events)
+
+
+def test_guard_allows_allowlisted_asset(tmp_path):
+    client = _FakeOrderClient()
+    manager = _manager(tmp_path, client)
+    result = manager.submit_limit(
+        inst_id="BTC-USDT", side="buy", size="0.01", price="50000",
+        client_order_id="NB123", candle_ts=123)
+    assert result["status"] == "acknowledged"
+    assert client.place_calls == 1
+
+
+def test_guard_rejects_malformed_instrument(tmp_path):
+    client = _FakeOrderClient()
+    manager = _manager(tmp_path, client)
+    for bad in ("BTC-USDC", "btc-usdt", "BTCUSDT"):
+        with pytest.raises(OrderManagerError, match="allowlist"):
+            manager.submit_limit(
+                inst_id=bad, side="buy", size="0.01", price="50000",
+                client_order_id="NB999", candle_ts=123)
+    assert client.place_calls == 0
+
+
+# --- Layer 3b: final execution guard (exchange adapter) --------------------
+
+class _Response:
+    def __init__(self, payload, status_code=200):
+        self.payload = payload
+        self.status_code = status_code
+        self.headers = {"Content-Type": "application/json"}
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class _RecordingSession:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def request(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if not self.responses:
+            raise AssertionError("Unexpected extra HTTP request")
+        return self.responses.pop(0)
+
+
+def _enabled_settings():
+    from nebula.config import Settings
+    return Settings(
+        api_key="demo-api-key", secret_key="demo-secret-key",
+        passphrase="demo-passphrase", enable_demo_orders=True,
+        max_drawdown_pct=0.05, kill_switch=False,
+        max_daily_loss_quote=100, max_risk_quote=5, max_position_quote=200,
+    )
+
+
+def test_adapter_rejects_forbidden_asset_before_any_http():
+    from nebula.exchange import OkxDemoClient
+    session = _RecordingSession()
+    client = OkxDemoClient(_enabled_settings(), session=session)
+    for asset in FORBIDDEN_19:
+        with pytest.raises(ValueError, match="allowlist"):
+            client.place_spot_limit(
+                inst_id=f"{asset}-USDT", side="buy", size="0.01",
+                price="100", client_order_id="NB123")
+        with pytest.raises(ValueError, match="allowlist"):
+            client.place_spot_oco_exit(
+                inst_id=f"{asset}-USDT", size="0.01", take_profit="120",
+                stop_loss="90", algo_client_order_id="NBP123")
+    assert session.calls == []
+
+
+def test_adapter_allows_allowlisted_asset():
+    # A sell is used so the test exercises the allowlist pass-through
+    # without needing the one-shot startup/risk permits that guard buys.
+    from nebula.exchange import OkxDemoClient
+    session = _RecordingSession(_Response(
+        {"code": "0", "msg": "", "data": [{"ordId": "123", "sCode": "0"}]}))
+    client = OkxDemoClient(_enabled_settings(), session=session)
+    client.get_spot_instrument = lambda inst_id: {
+        "instType": "SPOT", "instId": inst_id, "baseCcy": "BTC",
+        "quoteCcy": "USDT", "tickSz": "0.1", "lotSz": "0.0001",
+        "minSz": "0.0001", "state": "live",
+    }
+    result = client.place_spot_limit(
+        inst_id="BTC-USDT", side="sell", size="0.01", price="50000",
+        client_order_id="NB123")
+    assert result[0]["ordId"] == "123"
+    assert len(session.calls) == 1
+
+
+# --- Audit log --------------------------------------------------------------
+
+def test_rejection_audit_log_records_symbol_stage_decision_reason(tmp_path):
+    state = StateStore(str(tmp_path / "audit.db"))
+    decision = check_allowlist("PEPE-USDT", stage="execution_guard")
+    record_allowlist_rejection(state, decision)
+    record_allowlist_rejection(
+        state, check_allowlist("BTC-USDT", stage="execution_guard"))
+    record_allowlist_rejection(None, decision)
+    record_allowlist_rejection(SimpleNamespace(), decision)
+    events = [e for e in state.list_events()
+              if e["event_type"] == "allowlist_rejected"]
+    assert len(events) == 1
+    assert events[0]["details"] == {
+        "instrument": "PEPE-USDT", "stage": "execution_guard",
+        "decision": "rejected", "reason": "asset_not_in_demo_allowlist",
+        "allowlist_version": ALLOWLIST_VERSION,
+    }
+
+
+# --- Runtime integration ----------------------------------------------------
+
+class _FakePublicClient:
+    def __init__(self, assets):
+        self.assets = assets
+
+    def get_instruments(self):
+        return [{
+            "instId": f"{a}-USDT", "instType": "SPOT", "baseCcy": a,
+            "quoteCcy": "USDT", "tickSz": "0.1", "lotSz": "0.001",
+            "minSz": "0.001", "state": "live", "listTime": "1600000000000",
+        } for a in self.assets]
+
+    def get_tickers(self):
+        return [{
+            "instId": f"{a}-USDT", "bidPx": "99", "askPx": "99.1",
+            "volCcy24h": "5000000", "bidSz": "100", "askSz": "100",
+            "ts": "1799999999000", "last": "99.05",
+        } for a in self.assets]
+
+    def get_candles(self, inst_id, bar, limit):
+        now_ms = 1_800_000_000_000
+        latest = now_ms - 3_600_000
+        rows = []
+        for i in range(80):
+            ts = latest - i * 3_600_000
+            close = 100 + i * 0.01
+            rows.append([str(ts), str(close), str(close * 1.01),
+                         str(close * 0.99), str(close), "10", "1000",
+                         "1000", "1"])
+        return rows
+
+
+def test_runtime_cycle_excludes_forbidden_assets_and_audit_logs_them(tmp_path):
+    state = StateStore(str(tmp_path / "runtime.db"))
+    policy = RuntimePolicy(
+        bar="1H", candle_limit=100, max_symbols_to_analyze=30,
+        min_quote_volume=1_000_000, max_spread_pct=0.5,
+        min_volatility_pct=0.1, max_volatility_pct=5,
+        min_listing_age_days=30, min_data_points=51,
+        fast_ema=3, slow_ema=5)
+    clock = lambda: datetime.fromtimestamp(1_800_000_000, tz=timezone.utc)
+    runtime = ReadOnlyRuntime(
+        _FakePublicClient(FORBIDDEN_19 + ALLOWED_OVERLAP_8), state,
+        policy=policy, clock=clock)
+    result = runtime.run_once()
+
+    assert result["allowlist_version"] == ALLOWLIST_VERSION
+    assert result["universe_count"] == len(ALLOWED_OVERLAP_8)
+    assert result["eligible_count"] == len(ALLOWED_OVERLAP_8)
+    assert {s["instrument"] for s in result["signals"]} == {
+        f"{a}-USDT" for a in ALLOWED_OVERLAP_8}
+    assert len(result["allowlist_rejections"]) == len(FORBIDDEN_19)
+    assert {r["instrument"] for r in result["allowlist_rejections"]} == {
+        f"{a}-USDT" for a in FORBIDDEN_19}
+    events = [e for e in state.list_events(limit=100)
+              if e["event_type"] == "allowlist_rejected"]
+    assert len(events) == len(FORBIDDEN_19)
+    cycle = next(e for e in state.list_events(limit=100)
+                 if e["event_type"] == "runtime_cycle_completed")
+    assert cycle["details"]["allowlist_rejections"] == len(FORBIDDEN_19)
+    assert cycle["details"]["allowlist_version"] == ALLOWLIST_VERSION
+
+
+# --- Persistence across restart ----------------------------------------------
+
+def test_allowlist_survives_fresh_process_and_ignores_environment(tmp_path):
+    code = (
+        "import json, os\n"
+        "from nebula.allowlist import ALLOWLIST_VERSION, DEMO_ASSET_ALLOWLIST\n"
+        "print(json.dumps({'version': ALLOWLIST_VERSION,\n"
+        "                  'assets': sorted(DEMO_ASSET_ALLOWLIST),\n"
+        "                  'type': type(DEMO_ASSET_ALLOWLIST).__name__}))\n"
+    )
+    repo_root = __import__("pathlib").Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "src",
+             "NEBULA_ALLOWLIST": "PEPE,SHIB",
+             "NEBULA_DEMO_ASSETS": "PEPE"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["version"] == ALLOWLIST_VERSION
+    assert data["assets"] == sorted(CANONICAL_20)
+    assert data["type"] == "frozenset"

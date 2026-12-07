@@ -7,6 +7,7 @@ authorization and the exchange order gate remain separate mandatory controls.
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
 
+from .allowlist import ALLOWLIST_VERSION, check_allowlist
 from .instruments import SpotInstrument
 from .strategy import closed_candles
 
@@ -74,6 +75,16 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
     """
     if not isinstance(instrument, SpotInstrument):
         raise EntryPlanError("A validated SpotInstrument is required")
+    # Signal & entry planner: only allowlisted assets may produce a plan.
+    # This is defense in depth behind the universe filter, so a plan can
+    # never be built for an asset the Demo key cannot execute.
+    decision = check_allowlist(instrument.inst_id, stage="entry_planner")
+    if not decision.allowed:
+        raise EntryPlanError(
+            f"Instrument {instrument.inst_id} is not in the Demo asset "
+            f"allowlist (version {ALLOWLIST_VERSION}, reason={decision.reason}); "
+            "refusing entry plan"
+        )
     if instrument.state != "live" or instrument.quote_ccy != "USDT":
         raise EntryPlanError("Only live USDT-quoted Spot instruments are supported")
     if getattr(signal, "action", None) != "buy":

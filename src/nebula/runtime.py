@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import math
 
+from .allowlist import ALLOWLIST_VERSION, record_allowlist_rejection
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
 from .scanner import (
@@ -140,8 +141,12 @@ class ReadOnlyRuntime:
         if not isinstance(instruments, list) or not isinstance(tickers, list):
             raise RuntimeErrorSafe("Invalid public market response shape")
 
+        # Universe = live Spot USDT instruments intersected with the Demo
+        # asset allowlist. Rejections are audit-logged below, never silent.
+        allowlist_rejections = []
         raw_candidates = build_candidates(instruments, tickers, now_ms=now_ms,
-                                           max_ticker_age_ms=self.policy.max_ticker_age_ms)
+                                          max_ticker_age_ms=self.policy.max_ticker_age_ms,
+                                          rejections=allowlist_rejections)
         tick_by_id = {x.get("instId"): x for x in tickers if isinstance(x, dict) and x.get("instId")}
         instrument_by_id = {x.get("instId"): x for x in instruments
                             if isinstance(x, dict) and x.get("instId")}
@@ -200,7 +205,10 @@ class ReadOnlyRuntime:
             max_volatility_pct=self.policy.max_volatility_pct,
             min_listing_age_days=self.policy.min_listing_age_days,
             min_data_points=self.policy.min_data_points,
+            rejections=allowlist_rejections,
         )
+        for decision in allowlist_rejections:
+            record_allowlist_rejection(self.state, decision)
         lock = self.state.get_position_lock()
         breaker_status = self.circuit_breaker.status(now=now) if self.circuit_breaker else None
         reports = []
@@ -257,6 +265,8 @@ class ReadOnlyRuntime:
             "universe_count": len(raw_candidates),
             "analyzed_count": min(len(raw_candidates), self.policy.max_symbols_to_analyze),
             "eligible_count": len(ranked),
+            "allowlist_version": ALLOWLIST_VERSION,
+            "allowlist_rejections": [d.as_audit_details() for d in allowlist_rejections],
             "stale_instruments": stale,
             "data_quality_rejected": data_quality_rejected,
             "errors": errors,
@@ -279,6 +289,8 @@ class ReadOnlyRuntime:
         self.state.record_event("runtime_cycle_completed", None, {
             "bar": self.policy.bar, "universe_count": result["universe_count"],
             "eligible_count": result["eligible_count"],
+            "allowlist_version": ALLOWLIST_VERSION,
+            "allowlist_rejections": len(allowlist_rejections),
             "signal_count": len(reports), "errors": len(errors),
             "mode": result["mode"],
             "timestamp_utc": result["timestamp_utc"],

@@ -19,6 +19,7 @@ import requests
 
 from decimal import Decimal, InvalidOperation
 
+from .allowlist import require_allowlist
 from .config import DEMO_FLAG, DEMO_REST_URLS, Settings, SafetyError
 from .instruments import InstrumentRuleError, SpotInstrument
 from .bill_reconciliation import _create_complete_account_bills_snapshot
@@ -928,6 +929,9 @@ class OkxDemoClient:
                             stop_loss: str, algo_client_order_id: str):
         """Place a Spot sell OCO for already-filled base-asset quantity only."""
         self.settings.validate_order_permission()
+        # Final execution guard: also applies to protective OCO exits, so no
+        # order of any kind can reach the exchange for a non-allowlisted asset.
+        require_allowlist(inst_id, stage="execution_guard")
         if not algo_client_order_id or len(algo_client_order_id) > 32 or not algo_client_order_id.isalnum():
             raise ValueError("algo_client_order_id must be 1..32 alphanumeric characters")
         try:
@@ -958,6 +962,10 @@ class OkxDemoClient:
 
     def place_spot_limit(self, *, inst_id: str, side: str, size: str, price: str, client_order_id: str):
         self.settings.validate_order_permission()
+        # Final execution guard: the last boundary before the exchange.
+        # The order manager enforces this too; the adapter repeats it so a
+        # direct caller cannot bypass the allowlist either.
+        require_allowlist(inst_id, stage="execution_guard")
         if side not in {"buy", "sell"}:
             raise ValueError("side must be buy or sell")
         if not client_order_id or len(client_order_id) > 32 or not client_order_id.isalnum():

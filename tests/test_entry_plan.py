@@ -13,7 +13,7 @@ BASE_TS = 1_700_000_000_000
 
 def _instrument():
     return SpotInstrument(
-        inst_id="AAA-USDT", base_ccy="AAA", quote_ccy="USDT",
+        inst_id="BTC-USDT", base_ccy="BTC", quote_ccy="USDT",
         tick_size=Decimal("0.1"), lot_size=Decimal("0.001"),
         min_size=Decimal("0.001"), state="live",
     )

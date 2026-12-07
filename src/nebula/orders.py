@@ -1,4 +1,5 @@
 """Fail-closed order lifecycle coordinator for OKX Spot Demo."""
+from .allowlist import ALLOWLIST_VERSION, check_allowlist, record_allowlist_rejection
 from .config import SafetyError
 from .exchange import OkxError
 from .instruments import SpotInstrument
@@ -38,6 +39,17 @@ class DemoOrderManager:
                      position_client_order_id: str | None = None) -> dict:
         # The exchange adapter independently enforces the immutable Demo header
         # and the Settings order gate. This manager adds durable idempotency.
+        # Final execution guard: the last check before any order path.
+        # Deny-by-default — an asset outside the Demo allowlist can never
+        # reach the exchange, on either side. The rejection is audit-logged.
+        decision = check_allowlist(inst_id, stage="execution_guard")
+        if not decision.allowed:
+            record_allowlist_rejection(self.state, decision)
+            raise OrderManagerError(
+                f"Instrument {inst_id} is not permitted by the Demo asset "
+                f"allowlist (version {ALLOWLIST_VERSION}, reason={decision.reason}); "
+                "refusing order"
+            )
         if side not in {"buy", "sell"}:
             raise ValueError("side must be buy or sell")
         if self.circuit_breaker is not None:
