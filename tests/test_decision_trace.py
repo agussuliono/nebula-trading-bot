@@ -2112,21 +2112,28 @@ def test_expected_feed_identity_binds_provenance(tmp_path):
         assert "feed_expected_unparseable" in _verdict_kinds(verdict), field
         assert verdict["evidence_grade"] is False
 
-    # (b) An expected feed that is well-formed but captured at a
-    # different moment is an identity mismatch: the trace cannot be
-    # bound to a feed from another time. Each mutation is re-hashed,
-    # so the rejection tests the field, not the checksum.
-    for field, value in (
-            ("cycle_started_at_ms", trace.now_ms - 5000),
-            ("instruments_received_at_ms", trace.now_ms + 5000),
-            ("tickers_received_at_ms", trace.now_ms + 5000)):
-        expected = _rehashed(dict(trace.feed_completeness,
-                                  **{field: value}))
-        verdict = verify_trace_integrity(trace, expected_feed=expected,
+    # (b) Receipt times are validated by proximity, not equality
+    # (auditor decision 2026-12-08): a capture seconds from the cycle
+    # binds; a capture far from the cycle cannot vouch for it. Each
+    # mutation is re-hashed, so the verdict tests the field, not the
+    # checksum.
+    for field in ("instruments_received_at_ms",
+                  "tickers_received_at_ms"):
+        near = _rehashed(dict(
+            trace.feed_completeness,
+            **{field: trace.feed_completeness[field] + 5000}))
+        verdict = verify_trace_integrity(trace, expected_feed=near,
+                                         **base_kwargs)
+        assert verdict["feed_status"] == "FEED_COMPLETE_BOUND", field
+        far = _rehashed(dict(
+            trace.feed_completeness,
+            **{field: trace.feed_completeness[field] + 120_000}))
+        verdict = verify_trace_integrity(trace, expected_feed=far,
                                          **base_kwargs)
         assert verdict["status"] == "NOT_REPRODUCIBLE", field
         assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH", field
-        assert "feed_identity_mismatch" in _verdict_kinds(verdict), field
+        assert {"feed_identity_mismatch",
+                "feed_expected_unparseable"} & _verdict_kinds(verdict), field
         assert verdict["evidence_grade"] is False
 
     # A TRACE record naming a disallowed source is malformed, not
@@ -2138,6 +2145,42 @@ def test_expected_feed_identity_binds_provenance(tmp_path):
     verdict = verify_trace_integrity(tampered)
     assert verdict["status"] == "NOT_REPRODUCIBLE"
     assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+
+def test_expected_feed_structural_binding_tolerates_price_moves(tmp_path):
+    # Auditor decision 2026-12-08 (alternative c): an independently
+    # captured expected feed whose ticker PRICES moved binds the
+    # trace; a removed id or a changed ticker structure does not.
+    trace, _, _ = _fresh_trace(tmp_path)
+    base_kwargs = {"expected_source_sha": SOURCE_SHA,
+                   "expected_config": dict(trace.config)}
+    moved = [dict(r, last="1.5", bidPx="1.4", askPx="1.6",
+                  volCcy24h="999", ts=str(NOW_MS + 3000))
+             for r in trace.raw_tickers]
+    expected = build_feed_completeness(
+        trace.raw_instruments, moved,
+        cycle_started_at_ms=trace.now_ms + 2000,
+        instruments_received_at_ms=trace.now_ms + 2500,
+        tickers_received_at_ms=trace.now_ms + 3000)
+    assert expected["tickers_sha256"] != \
+        trace.feed_completeness["tickers_sha256"]
+    verdict = verify_trace_integrity(trace, expected_feed=expected,
+                                     **base_kwargs)
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
+    assert verdict["evidence_grade"] is True
+
+    for mutated in (moved[1:],
+                    [dict(r, extraField="x") for r in moved],
+                    [dict(r, last=1.5) for r in moved]):
+        expected = build_feed_completeness(
+            trace.raw_instruments, mutated,
+            cycle_started_at_ms=trace.now_ms + 2000,
+            instruments_received_at_ms=trace.now_ms + 2500,
+            tickers_received_at_ms=trace.now_ms + 3000)
+        verdict = verify_trace_integrity(trace, expected_feed=expected,
+                                         **base_kwargs)
+        assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
+        assert verdict["evidence_grade"] is False
 
 
 class _MissingTickerClient(UniverseClient):

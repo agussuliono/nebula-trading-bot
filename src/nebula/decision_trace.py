@@ -444,15 +444,51 @@ _ALLOWED_TICKERS_ENDPOINTS = ("/api/v5/market/tickers",)
 # between the two receipts. See the module docstring for the grounding.
 MAX_FEED_RECEIPT_SPREAD_MS = 60_000
 
+# Expected-feed identity (auditor decision 2026-12-08, alternative c):
+# structural exact-match across two independent fetches. Counts, id
+# sets, the raw instruments hash, and the ticker STRUCTURAL
+# fingerprint must match exactly; dynamic ticker values (prices,
+# volumes, timestamps) and receipt times legitimately differ between
+# fetches seconds apart, so the raw tickers hash stays an internal
+# snapshot-integrity check only and receipt times are validated by
+# proximity (MAX_FEED_RECEIPT_SPREAD_MS), never exact equality.
 _FEED_IDENTITY_FIELDS = (
     "source", "instruments_endpoint", "tickers_endpoint",
-    "cycle_started_at_ms", "instruments_received_at_ms",
-    "tickers_received_at_ms",
     "instrument_count", "ticker_count",
     "unparseable_instrument_rows", "unparseable_ticker_rows",
     "instrument_ids", "ticker_ids",
-    "instruments_sha256", "tickers_sha256",
+    "instruments_sha256", "tickers_structural_sha256",
 )
+
+
+def _tickers_structural_hash(rows) -> str:
+    """Fingerprint of ticker row STRUCTURE, tolerant of market moves.
+
+    Per row: instId, instType, the exact field set, and each field's
+    type — never a dynamic value. Detects added/removed/duplicated
+    ids, missing fields, wrong types, and schema changes across two
+    independent fetches, while price/volume/timestamp movement
+    between those fetches does not break the binding.
+    """
+    normalized = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            normalized.append({"__non_dict__": type(row).__name__})
+            continue
+        normalized.append({
+            "instId": row.get("instId")
+                      if isinstance(row.get("instId"), str) else None,
+            "instType": row.get("instType")
+                        if isinstance(row.get("instType"), str) else None,
+            "fields": sorted(str(k) for k in row),
+            "types": {str(k): type(v).__name__
+                      for k, v in sorted(row.items(),
+                                         key=lambda kv: str(kv[0]))},
+        })
+    normalized.sort(key=lambda r: (
+        r.get("instId") or "",
+        json.dumps(r, sort_keys=True, separators=(",", ":"))))
+    return _snapshot_hash(normalized)
 
 
 def _valid_ms(value) -> bool:
@@ -593,6 +629,7 @@ def build_feed_completeness(raw_instruments, raw_tickers, *,
                  if isinstance(r.get("instId"), str) and r["instId"]]),
         "instruments_sha256": _snapshot_hash(raw_instruments),
         "tickers_sha256": _snapshot_hash(raw_tickers),
+        "tickers_structural_sha256": _tickers_structural_hash(raw_tickers),
     }
     record["feed_sha256"] = _snapshot_hash(record)
     return record
@@ -654,7 +691,8 @@ def _feed_record_well_formed(record) -> str | None:
                 or value != sorted(set(value)):
             return (f"feed-completeness record field {key!r} is not a "
                     "sorted list of unique non-empty instrument ids")
-    for key in ("instruments_sha256", "tickers_sha256", "feed_sha256"):
+    for key in ("instruments_sha256", "tickers_sha256",
+                "tickers_structural_sha256", "feed_sha256"):
         value = record.get(key)
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value or ""):
             return f"feed-completeness record field {key!r} is not a 64-hex SHA-256"
@@ -847,6 +885,15 @@ def check_feed_completeness(trace: "DecisionTrace") -> list[dict]:
             "replayed": record["tickers_sha256"],
             "detail": "stored raw tickers hash differs from the "
                       "feed-completeness record",
+        })
+    if _tickers_structural_hash(trace.raw_tickers) != record.get(
+            "tickers_structural_sha256"):
+        mismatches.append({
+            "instrument": None, "kind": "feed_completeness_mismatch",
+            "stored": _tickers_structural_hash(trace.raw_tickers),
+            "replayed": record.get("tickers_structural_sha256"),
+            "detail": "stored raw tickers structural fingerprint "
+                      "differs from the feed-completeness record",
         })
     # F-10: recompute the anomaly metadata from the stored raw rows
     # and compare every field against the record. The checks above
@@ -2856,6 +2903,18 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
                 key for key in _FEED_IDENTITY_FIELDS
                 if _feed_identity(trace.feed_completeness).get(key)
                 != _feed_identity(expected_feed).get(key))
+            # Receipt times are validated by proximity, not equality:
+            # two independent fetches never share a receipt instant,
+            # but a capture far from the cycle cannot vouch for it.
+            for key in ("instruments_received_at_ms",
+                        "tickers_received_at_ms"):
+                stored_ms = trace.feed_completeness.get(key)
+                expected_ms = expected_feed.get(key)
+                if not _valid_ms(stored_ms) or not _valid_ms(expected_ms) \
+                        or abs(stored_ms - expected_ms) \
+                        > MAX_FEED_RECEIPT_SPREAD_MS:
+                    differing.append(key)
+            differing = sorted(set(differing))
             if differing:
                 feed_identity_differs = True
                 add("feed_identity_mismatch",
