@@ -18,8 +18,8 @@ from .allowlist import (
 from .decision_trace import (
     COMPARISON_BOOL, COMPARISON_GTE, COMPARISON_INFO, COMPARISON_LTE,
     COMPARISON_RANGE, DecisionTrace, GateResult, SymbolTrace,
-    allowlist_sha256, candles_sha256, finalize_symbol, is_valid_source_sha,
-    new_cycle_id, policy_config,
+    allowlist_sha256, build_snapshot_manifest, candles_sha256,
+    finalize_symbol, is_valid_source_sha, new_cycle_id, policy_config,
 )
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
@@ -440,6 +440,7 @@ class ReadOnlyRuntime:
         expected_slot = (now_ms // bar_ms) * bar_ms - bar_ms
         for symbol in traces.values():
             self._finalize_symbol(symbol)
+        ordered_symbols = [traces[key] for key in sorted(traces)]
         trace = DecisionTrace(
             cycle_id=new_cycle_id(),
             candle_ts=expected_slot if expected_slot > 0 else 0,
@@ -449,9 +450,13 @@ class ReadOnlyRuntime:
             config=policy_config(self.policy),
             allowlist_version=ALLOWLIST_VERSION,
             allowlist_sha256=allowlist_sha256(),
-            symbols=[traces[key] for key in sorted(traces)],
+            symbols=ordered_symbols,
             raw_instruments=raw_instruments,
             raw_tickers=raw_tickers,
+            # R-01: pin the snapshot completeness manifest at build
+            # time, from the same rows and symbols the trace stores.
+            snapshot_manifest=build_snapshot_manifest(
+                raw_instruments, raw_tickers, ordered_symbols),
             # F-06: mark, never guess. A trace whose source SHA is not
             # a valid commit SHA is stored as not-evidence and must
             # never be presented as proof of a cycle.

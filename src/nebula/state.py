@@ -278,6 +278,7 @@ class StateStore:
                 allowlist_sha256 TEXT NOT NULL,
                 raw_instruments_json TEXT,
                 raw_tickers_json TEXT,
+                snapshot_manifest_json TEXT,
                 evidence_status TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )""")
@@ -292,6 +293,8 @@ class StateStore:
                 db.execute("ALTER TABLE decision_traces ADD COLUMN raw_instruments_json TEXT")
             if "raw_tickers_json" not in trace_columns:
                 db.execute("ALTER TABLE decision_traces ADD COLUMN raw_tickers_json TEXT")
+            if "snapshot_manifest_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN snapshot_manifest_json TEXT")
             if "evidence_status" not in trace_columns:
                 db.execute("ALTER TABLE decision_traces ADD COLUMN evidence_status TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS decision_trace_symbols (
@@ -1263,13 +1266,14 @@ class StateStore:
                 """INSERT INTO decision_traces(
                     cycle_id,candle_ts,bar,source_sha,now_ms,config_json,
                     allowlist_version,allowlist_sha256,raw_instruments_json,
-                    raw_tickers_json,evidence_status)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    raw_tickers_json,snapshot_manifest_json,evidence_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (parsed.cycle_id, parsed.candle_ts, parsed.bar, parsed.source_sha,
                  parsed.now_ms, json.dumps(parsed.config, sort_keys=True),
                  parsed.allowlist_version, parsed.allowlist_sha256,
                  json.dumps(parsed.raw_instruments, sort_keys=True),
                  json.dumps(parsed.raw_tickers, sort_keys=True),
+                 json.dumps(parsed.snapshot_manifest, sort_keys=True),
                  parsed.evidence_status),
             )
             for symbol in parsed.symbols:
@@ -1348,6 +1352,12 @@ class StateStore:
                 if header["raw_instruments_json"] is not None else [],
                 raw_tickers=json.loads(header["raw_tickers_json"])
                 if header["raw_tickers_json"] is not None else [],
+                # R-01: the manifest is stored as written at cycle time.
+                # A legacy row (column NULL) reads back with no
+                # manifest, so verify flags it incomplete — never as
+                # a manifest that was silently rebuilt from the rows.
+                snapshot_manifest=json.loads(header["snapshot_manifest_json"])
+                if header["snapshot_manifest_json"] is not None else {},
                 evidence_status=str(header["evidence_status"])
                 if header["evidence_status"] is not None else "",
             )

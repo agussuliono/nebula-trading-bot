@@ -87,6 +87,29 @@ BUILD_CASES = [
                    "listTime": "1600000000000"}],
                  [_ticker("BTC-USDT"), _ticker("btc-usdt"),
                   _ticker("BTCUSDT"), _ticker("BTC-USDC")])),
+    ("malformed-ids-typed",
+     # P1-B: instrument ids of many shapes — None, int, list, nested
+     # dict — plus their tickers. The base handles all of these
+     # without an exception (they are grouped under str(instId) and
+     # fail the shape gate); the head must agree exactly.
+     _build_case([_instrument("BTC"),
+                  {"instId": None, "instType": "SPOT", "baseCcy": "BTC",
+                   "quoteCcy": "USDT", "state": "live",
+                   "listTime": "1600000000000"},
+                  {"instId": 123, "instType": "SPOT", "baseCcy": "BTC",
+                   "quoteCcy": "USDT", "state": "live",
+                   "listTime": "1600000000000"},
+                  {"instId": ["BTC-USDT"], "instType": "SPOT",
+                   "baseCcy": "BTC", "quoteCcy": "USDT", "state": "live",
+                   "listTime": "1600000000000"},
+                  {"instId": {"base": "BTC"}, "instType": "SPOT",
+                   "baseCcy": "BTC", "quoteCcy": "USDT", "state": "live",
+                   "listTime": "1600000000000"}],
+                 [_ticker("BTC-USDT"), _ticker("123"),
+                  _ticker("['BTC-USDT']"), _ticker("{'base': 'BTC'}")])),
+    ("bad-volume-string",
+     _build_case([_instrument("BTC")],
+                 [_ticker("BTC-USDT", volume="not-a-number")])),
     ("non-usdt-quote",
      _build_case([_instrument("BTC", quoteCcy="USDC")],
                  [_ticker("BTC-USDT")])),
@@ -156,6 +179,15 @@ RANK_CASES = [
      {"items": [_candidate("BTC-USDC"), _candidate("btc-usdt"),
                 _candidate("BTCUSDT"), _candidate("BTC-USDT")],
       "thresholds": THRESHOLDS}),
+    ("malformed-ids-typed",
+     # P1-B: candidate ids of many shapes — None, int, lowercase —
+     # must be rejected exactly as the base rejects them, with the
+     # valid candidate unaffected. (Unhashable ids — list, dict — crash
+     # the base's duplicate counting, so they are covered by the
+     # head-only hardening tests instead.)
+     {"items": [_candidate(None), _candidate(123),
+                _candidate("btc-usdt"), _candidate("BTC-USDT")],
+      "thresholds": THRESHOLDS}),
     ("non-allowlisted",
      {"items": [_candidate("PEPE-USDT"), _candidate("BTC-USDT")],
       "thresholds": THRESHOLDS}),
@@ -168,6 +200,20 @@ RANK_CASES = [
      {"items": [_candidate("BTC-USDT", age="30"),
                 _candidate("ETH-USDT", points=51.0),
                 _candidate("SOL-USDT")],
+      "thresholds": THRESHOLDS}),
+    ("wrong-types-extended",
+     # P1-B: listing-age / data-points fields of the wrong type —
+     # string, float, None, bool — must exclude exactly as the base
+     # excludes them. (Wrong-typed quote_volume / spread crash the
+     # base's finiteness check, so they are covered head-only.)
+     {"items": [_candidate("BTC-USDT", age="30"),
+                _candidate("ETH-USDT", age=30.0),
+                _candidate("SOL-USDT", age=None),
+                _candidate("XRP-USDT", age=True),
+                _candidate("ADA-USDT", points="51"),
+                _candidate("DOGE-USDT", points=51.0),
+                _candidate("LTC-USDT", points=None),
+                _candidate("NEAR-USDT")],
       "thresholds": THRESHOLDS}),
     ("threshold-failures",
      {"items": [_candidate("BTC-USDT", volume=999_999),
@@ -191,9 +237,29 @@ RANK_CASES = [
 @pytest.fixture(scope="module")
 def base_src(tmp_path_factory):
     dest = tmp_path_factory.mktemp("nebula-base")
-    archive = subprocess.run(
-        ["git", "-C", str(WORKTREE), "archive", BASE_SHA],
-        stdout=subprocess.PIPE, check=True)
+    try:
+        archive = subprocess.run(
+            ["git", "-C", str(WORKTREE), "archive", BASE_SHA],
+            stdout=subprocess.PIPE, check=True)
+    except subprocess.CalledProcessError:
+        # CI checks out shallow (fetch-depth: 1), so the base commit
+        # object is absent and `git archive` fails with exit 128.
+        # Fetch just that commit, then retry. A base that cannot be
+        # obtained is a HARD failure: a differential test that cannot
+        # compare base vs head must FAIL, never skip or pass silently.
+        fetch = subprocess.run(
+            ["git", "-C", str(WORKTREE), "fetch", "--depth", "1",
+             "origin", BASE_SHA],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if fetch.returncode != 0:
+            pytest.fail(
+                f"differential base {BASE_SHA} is not in this checkout "
+                f"and could not be fetched from origin "
+                f"(git fetch exit {fetch.returncode}): "
+                f"{fetch.stderr.strip()}")
+        archive = subprocess.run(
+            ["git", "-C", str(WORKTREE), "archive", BASE_SHA],
+            stdout=subprocess.PIPE, check=True)
     subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout,
                    check=True)
     return dest / "src"

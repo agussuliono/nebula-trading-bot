@@ -40,13 +40,46 @@ def _safe_comparison(check) -> bool:
     A field of the wrong type (for example listing_age_days given as
     a string) must exclude the candidate, never crash the ranking —
     the pre-trace code skipped such items before reaching the
-    comparisons. Only TypeError is swallowed: a genuine arithmetic
-    problem must still surface.
+    comparisons. TypeError and ValueError are both swallowed: the
+    second covers conversion-type failures in exotic numeric types
+    (for example a float subclass whose comparison converts and
+    fails). Any other exception is NOT swallowed here — it is caught
+    by the per-item safety net in rank_candidates, which records the
+    failure as a gate instead of letting the ranking abort unrecorded.
     """
     try:
         return bool(check())
-    except TypeError:
+    except (TypeError, ValueError):
         return False
+
+
+def _all_finite(values) -> bool:
+    """True only when every value is a finite real number.
+
+    A field of the wrong type (a string, None, an exotic object) or
+    a number too large to convert (OverflowError) is not finite — the
+    candidate is malformed, never a crash.
+    """
+    for value in values:
+        try:
+            if not math.isfinite(value):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return True
+
+
+def _count_for(counts, inst_id) -> int:
+    """Duplicate count for an instrument id, 0 when it is unhashable.
+
+    An unhashable id (a list, a dict) can never be counted; it is
+    malformed either way, so it reads as "not exactly one record"
+    and is excluded by the duplicate gate below.
+    """
+    try:
+        return counts.get(inst_id, 0)
+    except TypeError:
+        return 0
 
 
 def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
@@ -85,82 +118,36 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
     counts = {}
     for item in items:
         if isinstance(item, MarketCandidate):
-            counts[item.inst_id] = counts.get(item.inst_id, 0) + 1
+            try:
+                counts[item.inst_id] = counts.get(item.inst_id, 0) + 1
+            except TypeError:
+                # Unhashable id (a list, a dict): malformed either way;
+                # it is excluded below without ever being counted.
+                continue
     for x in items:
         if not isinstance(x, MarketCandidate):
             continue
         gates = []
-        shape_ok = bool(SYMBOL_RE.fullmatch(str(x.inst_id)))
-        # The allowlist is consulted only for well-formed ids, exactly
-        # as before the trace change and exactly as build_candidates
-        # does: a malformed id never reaches the allowlist check and
-        # never produces an allowlist rejection. Without this guard a
-        # malformed instrument would gain a spurious rejection entry.
-        if shape_ok:
-            decision = check_allowlist(x.inst_id, stage="universe_rank")
+        try:
+            _evaluate_candidate(
+                x, counts, rejections, gates,
+                min_quote_volume=min_quote_volume,
+                max_spread_pct=max_spread_pct,
+                min_volatility_pct=min_volatility_pct,
+                max_volatility_pct=max_volatility_pct,
+                min_listing_age_days=min_listing_age_days,
+                min_data_points=min_data_points)
+        except Exception as exc:
+            # Fail-closed safety net (P1-B): one malformed item must
+            # never abort the ranking or escape unrecorded. The item
+            # is excluded, the failure is recorded as a gate naming
+            # the exception type, and ranking continues with the rest.
+            # A pre-existing candidate_well_formed gate is replaced,
+            # never duplicated, so the trace stays well-formed.
+            gates = [g for g in gates if g.gate != "candidate_well_formed"]
             gates.append(GateResult(
-                "allowlist", decision.allowed, decision.allowed, None, COMPARISON_BOOL,
-                "" if decision.allowed else decision.reason))
-            if not decision.allowed:
-                if rejections is not None:
-                    rejections.append(decision)
-        else:
-            gates.append(GateResult(
-                "allowlist", None, None, None, COMPARISON_INFO,
-                "allowlist not evaluated: instrument id is malformed"))
-        duplicate = counts.get(x.inst_id, 0) != 1
-        gates.append(GateResult(
-            "duplicate_candidate", not duplicate, not duplicate, None, COMPARISON_BOOL,
-            "" if not duplicate else "duplicate candidate records for instrument"))
-        values = (x.quote_volume, x.spread_pct, x.volatility_pct)
-        values_ok = all(math.isfinite(v) for v in values)
-        types_ok = (
-            not isinstance(x.listing_age_days, bool) and isinstance(x.listing_age_days, int)
-            and not isinstance(x.data_points, bool) and isinstance(x.data_points, int)
-        )
-        well_formed = shape_ok and values_ok and types_ok
-        gates.append(GateResult(
-            "candidate_well_formed", well_formed, well_formed, None, COMPARISON_BOOL,
-            "" if well_formed else "candidate record is malformed or has non-finite values"))
-        # Threshold gates are evaluated defensively: a field of the
-        # wrong type (for example listing_age_days given as a string)
-        # must exclude the item, never crash the ranking. The old code
-        # skipped such items before reaching the comparisons; the gate
-        # records the same exclusion with its reason.
-        volume_ok = _safe_comparison(lambda: x.quote_volume >= min_quote_volume)
-        gates.append(GateResult(
-            "quote_volume", volume_ok, x.quote_volume,
-            min_quote_volume, COMPARISON_GTE,
-            "" if volume_ok
-            else f"quote_volume {x.quote_volume} below minimum {min_quote_volume}"))
-        spread_ok = _safe_comparison(
-            lambda: 0 <= x.spread_pct <= max_spread_pct)
-        gates.append(GateResult(
-            "spread", spread_ok, x.spread_pct,
-            [0.0, max_spread_pct], COMPARISON_RANGE,
-            "" if spread_ok
-            else f"spread_pct {x.spread_pct} outside [0, {max_spread_pct}]"))
-        volatility_ok = _safe_comparison(
-            lambda: min_volatility_pct <= x.volatility_pct <= max_volatility_pct)
-        gates.append(GateResult(
-            "volatility", volatility_ok,
-            x.volatility_pct, [min_volatility_pct, max_volatility_pct], COMPARISON_RANGE,
-            "" if volatility_ok
-            else f"volatility_pct {x.volatility_pct} outside [{min_volatility_pct}, {max_volatility_pct}]"))
-        age_ok = _safe_comparison(
-            lambda: x.listing_age_days >= min_listing_age_days)
-        gates.append(GateResult(
-            "listing_age", age_ok, x.listing_age_days,
-            min_listing_age_days, COMPARISON_GTE,
-            "" if age_ok
-            else f"listing_age_days {x.listing_age_days} below minimum {min_listing_age_days}"))
-        points_ok = _safe_comparison(
-            lambda: x.data_points >= min_data_points)
-        gates.append(GateResult(
-            "data_points", points_ok, x.data_points,
-            min_data_points, COMPARISON_GTE,
-            "" if points_ok
-            else f"data_points {x.data_points} below minimum {min_data_points}"))
+                "candidate_well_formed", False, False, None, COMPARISON_BOOL,
+                f"candidate evaluation failed: {type(exc).__name__}"))
         if trace is not None:
             trace.append({"instrument": x.inst_id, "stage": "rank", "gates": gates})
         if all(g.passed for g in gates):
@@ -171,6 +158,90 @@ def rank_candidates(items: list[MarketCandidate], *, min_quote_volume: float,
         abs(x.volatility_pct - volatility_midpoint),
         -x.listing_age_days, -x.data_points, x.inst_id,
     ))
+
+
+def _evaluate_candidate(x, counts, rejections, gates, *, min_quote_volume,
+                        max_spread_pct, min_volatility_pct,
+                        max_volatility_pct, min_listing_age_days,
+                        min_data_points) -> None:
+    """Evaluate one candidate's gates (extracted for the safety net).
+
+    Appends the allowlist, duplicate, well-formed, and threshold
+    gates for ``x`` to ``gates``. Raises only on a malformed item
+    whose evaluation itself fails; the caller records that failure
+    as a gate instead of letting it abort the ranking.
+    """
+    shape_ok = bool(SYMBOL_RE.fullmatch(str(x.inst_id)))
+    # The allowlist is consulted only for well-formed ids, exactly
+    # as before the trace change and exactly as build_candidates
+    # does: a malformed id never reaches the allowlist check and
+    # never produces an allowlist rejection. Without this guard a
+    # malformed instrument would gain a spurious rejection entry.
+    if shape_ok:
+        decision = check_allowlist(x.inst_id, stage="universe_rank")
+        gates.append(GateResult(
+            "allowlist", decision.allowed, decision.allowed, None, COMPARISON_BOOL,
+            "" if decision.allowed else decision.reason))
+        if not decision.allowed:
+            if rejections is not None:
+                rejections.append(decision)
+    else:
+        gates.append(GateResult(
+            "allowlist", None, None, None, COMPARISON_INFO,
+            "allowlist not evaluated: instrument id is malformed"))
+    duplicate = _count_for(counts, x.inst_id) != 1
+    gates.append(GateResult(
+        "duplicate_candidate", not duplicate, not duplicate, None, COMPARISON_BOOL,
+        "" if not duplicate else "duplicate candidate records for instrument"))
+    values = (x.quote_volume, x.spread_pct, x.volatility_pct)
+    values_ok = _all_finite(values)
+    types_ok = (
+        not isinstance(x.listing_age_days, bool) and isinstance(x.listing_age_days, int)
+        and not isinstance(x.data_points, bool) and isinstance(x.data_points, int)
+    )
+    well_formed = shape_ok and values_ok and types_ok
+    gates.append(GateResult(
+        "candidate_well_formed", well_formed, well_formed, None, COMPARISON_BOOL,
+        "" if well_formed else "candidate record is malformed or has non-finite values"))
+    # Threshold gates are evaluated defensively: a field of the
+    # wrong type (for example listing_age_days given as a string)
+    # must exclude the item, never crash the ranking. The old code
+    # skipped such items before reaching the comparisons; the gate
+    # records the same exclusion with its reason.
+    volume_ok = _safe_comparison(lambda: x.quote_volume >= min_quote_volume)
+    gates.append(GateResult(
+        "quote_volume", volume_ok, x.quote_volume,
+        min_quote_volume, COMPARISON_GTE,
+        "" if volume_ok
+        else f"quote_volume {x.quote_volume} below minimum {min_quote_volume}"))
+    spread_ok = _safe_comparison(
+        lambda: 0 <= x.spread_pct <= max_spread_pct)
+    gates.append(GateResult(
+        "spread", spread_ok, x.spread_pct,
+        [0.0, max_spread_pct], COMPARISON_RANGE,
+        "" if spread_ok
+        else f"spread_pct {x.spread_pct} outside [0, {max_spread_pct}]"))
+    volatility_ok = _safe_comparison(
+        lambda: min_volatility_pct <= x.volatility_pct <= max_volatility_pct)
+    gates.append(GateResult(
+        "volatility", volatility_ok,
+        x.volatility_pct, [min_volatility_pct, max_volatility_pct], COMPARISON_RANGE,
+        "" if volatility_ok
+        else f"volatility_pct {x.volatility_pct} outside [{min_volatility_pct}, {max_volatility_pct}]"))
+    age_ok = _safe_comparison(
+        lambda: x.listing_age_days >= min_listing_age_days)
+    gates.append(GateResult(
+        "listing_age", age_ok, x.listing_age_days,
+        min_listing_age_days, COMPARISON_GTE,
+        "" if age_ok
+        else f"listing_age_days {x.listing_age_days} below minimum {min_listing_age_days}"))
+    points_ok = _safe_comparison(
+        lambda: x.data_points >= min_data_points)
+    gates.append(GateResult(
+        "data_points", points_ok, x.data_points,
+        min_data_points, COMPARISON_GTE,
+        "" if points_ok
+        else f"data_points {x.data_points} below minimum {min_data_points}"))
 
 
 def build_candidates(instruments: list[dict], tickers: list[dict], *, now_ms: int | None = None,

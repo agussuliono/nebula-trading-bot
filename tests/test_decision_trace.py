@@ -12,10 +12,10 @@ from dataclasses import replace as _replace
 import pytest
 
 from nebula.decision_trace import (
-    DecisionTrace, candles_sha256, check_gate_completeness,
-    compare_decisions, cycle_completion_status, is_valid_source_sha,
-    replay_decisions, replay_pipeline, verify_metrics,
-    verify_trace_integrity,
+    DecisionTrace, build_snapshot_manifest, candles_sha256,
+    check_gate_completeness, check_snapshot_manifest, compare_decisions,
+    cycle_completion_status, is_valid_source_sha, replay_decisions,
+    replay_pipeline, verify_metrics, verify_trace_integrity,
 )
 from nebula.runtime import ReadOnlyRuntime, RuntimePolicy, RuntimeErrorSafe
 from nebula.state import StateStore
@@ -308,6 +308,43 @@ def test_trace_persistence_failure_aborts_the_cycle(monkeypatch, tmp_path):
                    for e in state.list_events())
 
 
+def test_retry_after_trace_store_failure_is_a_new_cycle(monkeypatch, tmp_path):
+    """P2: a retry after a trace-store failure must not look like the
+    first cycle completed. The failed attempt leaves no trace and no
+    completion event; the retry is a fresh cycle with its own
+    cycle_id, and its completion event points at the retry's trace.
+    """
+    runtime, state = _runtime(tmp_path, UniverseClient())
+    real_store = state.store_decision_trace
+    attempts = {"n": 0}
+
+    def _fail_once(trace):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("disk full")
+        return real_store(trace)
+
+    monkeypatch.setattr(state, "store_decision_trace", _fail_once)
+    with pytest.raises(RuntimeErrorSafe):
+        runtime.run_once()
+    # The first attempt is invisible as a completed cycle.
+    assert state.list_decision_traces() == []
+    assert not any(e["event_type"] == "runtime_cycle_completed"
+                   for e in state.list_events())
+
+    result = runtime.run_once()
+    assert attempts["n"] == 2
+    trace = _stored_trace(state, result)
+    assert trace is not None
+    events = [e for e in state.list_events()
+              if e["event_type"] == "runtime_cycle_completed"]
+    assert len(events) == 1
+    assert (events[0]["details"]["decision_trace_cycle_id"]
+            == trace.cycle_id)
+    assert len(state.list_decision_traces()) == 1
+    assert verify_trace_integrity(trace)["status"] == "REPRODUCIBLE"
+
+
 def test_signal_detail_matches_trend_signal_and_exposes_ema_values():
     closes = [100 + i * 0.5 for i in range(80)]
     candles = _candles(closes=closes)
@@ -406,10 +443,10 @@ def test_replay_catches_tampered_gate_value(tmp_path):
 def test_replay_catches_tampered_config(tmp_path):
     # The replay runs the tampered config, so the tamper is caught by
     # the decisions it changes (cut at 5 instead of 30), not by a
-    # config_mismatch kind. Honest limit: a config change that alters
-    # NO decision is not detectable from the trace alone — the config
-    # is pinned in the trace for the reader to compare against the
-    # known policy, it is not self-authenticating.
+    # config_mismatch kind. A config change that alters NO decision is
+    # a different claim: it is caught by the config-provenance split
+    # (R-03, tested below), not by the decision replay — the two
+    # statuses must not be confused.
     trace, _, _ = _fresh_trace(tmp_path)
     tampered = DecisionTrace.from_dict(trace.to_dict())
     tampered.config["max_symbols_to_analyze"] = 5
@@ -619,6 +656,9 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
         "cycle_id": cycle_id, "trace_recorded": True,
         "trace_corrupt": False, "event_recorded": True,
         "evidence_valid": True, "complete": True,
+        # P1-D: a cycle whose trace replays clean is both complete
+        # and reproducible — the two claims are reported separately.
+        "reproducible": True, "reproducibility_status": "REPRODUCIBLE",
     }
 
     # Store failure: run_once raises, so there is no result to misread;
@@ -647,6 +687,7 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
         "cycle_id": "legacy-cycle", "trace_recorded": False,
         "trace_corrupt": False, "event_recorded": True,
         "evidence_valid": False, "complete": False,
+        "reproducible": False, "reproducibility_status": "trace_missing",
     }
 
     # Trace without its event: incomplete, not a success.
@@ -668,7 +709,8 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Historical XLM fixture: anchor values from verified 2026-12-06 evidence.
+# Synthetic XLM regression fixture: a reconstruction with verified
+# anchors, NOT a historical reproduction of the 2026-12-06 cycle.
 # ---------------------------------------------------------------------------
 
 # Values below marked VERIFIED come from the reconciliation report
@@ -715,7 +757,7 @@ def _xlm_closes_with_margin(target=0.000022, count=200):
     return base + [(low + high) / 2]
 
 
-class HistoricalXLMClient:
+class SyntheticXLMClient:
     """Minimal feed carrying the verified 2026-12-06 anchor values."""
 
     def __init__(self, xlm_candles):
@@ -754,7 +796,15 @@ class HistoricalXLMClient:
         return _candles()
 
 
-def test_historical_xlm_anchor_values_replay(tmp_path):
+def test_synthetic_xlm_regression_fixture_replays_verified_anchors(tmp_path):
+    """Synthetic regression fixture: verified anchors replay, not history.
+
+    This is NOT a reproduction of the real 2026-12-06 cycle — the
+    live ticker snapshot was never stored, so the fixture is a
+    reconstruction whose closes, spread and volatility are modelled.
+    Only the marked VERIFIED anchors (volumes, listing age, EMA
+    margin, signal action/reason/candle) are historical evidence.
+    """
     xlm_candles = _rows_from_closes(_xlm_closes_with_margin())
     state = StateStore(str(tmp_path / "xlm.sqlite3"))
     policy = RuntimePolicy(bar="1H", candle_limit=200, max_symbols_to_analyze=30,
@@ -762,7 +812,7 @@ def test_historical_xlm_anchor_values_replay(tmp_path):
                            min_volatility_pct=.2, max_volatility_pct=5,
                            min_listing_age_days=30, min_data_points=51,
                            fast_ema=20, slow_ema=50)
-    runtime = ReadOnlyRuntime(HistoricalXLMClient(xlm_candles), state,
+    runtime = ReadOnlyRuntime(SyntheticXLMClient(xlm_candles), state,
                               policy=policy, clock=lambda: NOW,
                               source_sha=SOURCE_SHA)
     result = runtime.run_once()
@@ -803,3 +853,505 @@ def test_historical_xlm_anchor_values_replay(tmp_path):
     nudged[0][3] = f"{new_close * 0.995:.10f}"
     nudged[0][4] = f"{new_close:.10f}"
     assert trend_signal_detail(nudged, 20, 50).action == "hold"
+
+# ---------------------------------------------------------------------------
+# R-01: snapshot completeness manifest.
+# ---------------------------------------------------------------------------
+
+def test_snapshot_manifest_is_stored_and_matches_the_feed(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    manifest = trace.snapshot_manifest
+    assert manifest["raw_instrument_count"] == 156
+    assert manifest["raw_ticker_count"] == 156
+    assert manifest["unparseable_instrument_rows"] == 0
+    assert manifest["unparseable_ticker_rows"] == 0
+    assert manifest["duplicate_instrument_ids"] == []
+    assert manifest["duplicate_ticker_ids"] == []
+    assert manifest["symbols_without_trace"] == []
+    assert manifest["trace_symbols_without_instrument"] == []
+    assert manifest["mapping"]["XLM-USDT"]["has_trace"] is True
+    assert manifest["mapping"]["XLM-USDT"]["instrument_rows"] == 1
+    assert manifest["mapping"]["XLM-USDT"]["ticker_rows"] == 1
+    assert manifest["mapping"]["BTC-USDT"]["has_trace"] is True
+    assert manifest["raw_instruments_sha256"] != manifest["raw_tickers_sha256"]
+    import re as _re
+
+    assert _re.fullmatch(r"[0-9a-f]{64}", manifest["manifest_sha256"])
+    assert check_snapshot_manifest(trace) == []
+    assert verify_trace_integrity(trace)["status"] == "REPRODUCIBLE"
+
+
+def test_snapshot_manifest_survives_the_db_round_trip(tmp_path):
+    trace, state, result = _fresh_trace(tmp_path)
+    stored = state.get_decision_trace(result["decision_trace"]["cycle_id"])
+    assert stored is not None
+    assert stored["snapshot_manifest"]["raw_instrument_count"] == 156
+    assert stored["snapshot_manifest"] == trace.snapshot_manifest
+    assert verify_trace_integrity(stored)["status"] == "REPRODUCIBLE"
+
+
+def test_manifest_catches_edited_raw_row_the_replay_cannot_see(tmp_path):
+    # tickSz is never read by any gate, metric, or pipeline stage: the
+    # pre-manifest checks (replay_decisions, verify_metrics, gate
+    # completeness) all pass on this tamper — only the manifest, which
+    # hashes the raw rows themselves, catches it. This is the exact
+    # class of silent snapshot loss R-01 exists for.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.raw_instruments[0]["tickSz"] = "0.2"
+    assert replay_decisions(tampered)["mismatches"] == []
+    assert verify_metrics(tampered)["mismatches"] == []
+    assert check_gate_completeness(tampered) == []
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "snapshot_manifest_mismatch" in _verdict_kinds(verdict)
+
+
+def test_manifest_catches_deleted_raw_row(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    del tampered.raw_tickers[0]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "snapshot_manifest_mismatch" in _verdict_kinds(verdict)
+
+
+def test_manifest_catches_orphan_ticker_deletion_the_replay_ignores(tmp_path):
+    # A ticker row with no instrument is ignored by the replay
+    # entirely — only the manifest notices it is gone.
+    class OrphanClient:
+        def __init__(self):
+            self.instruments = [_instrument("BTC")]
+            self.tickers = [_ticker("BTC-USDT", volume=5_000_000),
+                            _ticker("ETH-USDT", volume=4_000_000)]
+
+        def get_instruments(self):
+            return self.instruments
+
+        def get_tickers(self):
+            return self.tickers
+
+        def get_candles(self, inst_id, bar, limit):
+            return _candles()
+
+    runtime, state = _runtime(tmp_path, OrphanClient())
+    result = runtime.run_once()
+    trace = _stored_trace(state, result)
+    assert trace.snapshot_manifest["tickers_without_instrument"] == ["ETH-USDT"]
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.raw_tickers = [t for t in tampered.raw_tickers
+                            if t["instId"] != "ETH-USDT"]
+    assert replay_decisions(tampered)["mismatches"] == []
+    assert verify_metrics(tampered)["mismatches"] == []
+    assert check_gate_completeness(tampered) == []
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "snapshot_manifest_mismatch" in _verdict_kinds(verdict)
+
+
+def test_manifest_catches_symbol_removed_from_trace(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.symbols = [s for s in tampered.symbols
+                        if s.instrument != "F000-USDT"]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "snapshot_manifest_mismatch" in _verdict_kinds(verdict)
+
+
+def test_trace_without_manifest_is_not_reproducible(tmp_path):
+    # A legacy trace (or one whose manifest was stripped) cannot prove
+    # its snapshot is complete — it must fail, never pass on the
+    # strength of the replay alone.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.snapshot_manifest = {}
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "snapshot_manifest_missing" in _verdict_kinds(verdict)
+
+# ---------------------------------------------------------------------------
+# R-02: gate schema validation (value types, outcome status, stage
+# consistency, inter-gate dependencies).
+# ---------------------------------------------------------------------------
+
+def test_gate_schema_catches_malformed_value_types(tmp_path):
+    # A gate value stored as a string used to pass every check: the
+    # float-tolerance comparison coerces "5000000" and calls it equal
+    # to 5000000. The schema check must catch the wrong type itself.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, value="5000000") if g.gate == "quote_volume" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "quote_volume"
+               for m in verdict["mismatches"])
+
+    # A threshold with the wrong shape (a scalar where a range pair
+    # belongs) is equally malformed.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, threshold=0.25) if g.gate == "spread" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "spread"
+               for m in verdict["mismatches"])
+
+
+def test_gate_schema_catches_non_boolean_outcome_and_bad_comparison(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    # passed stored as the string "true" instead of the boolean True.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, passed="true") if g.gate == "quote_volume" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "quote_volume"
+               for m in verdict["mismatches"])
+
+    # An informational gate that claims a pass/fail outcome.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, passed=True) if g.gate == "ema_signal" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "ema_signal"
+               for m in verdict["mismatches"])
+
+    # A comparison the gate may never carry.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, comparison="!=") if g.gate == "quote_volume" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "quote_volume"
+               for m in verdict["mismatches"])
+
+
+def test_gate_schema_catches_flipped_outcome_with_value_untouched(tmp_path):
+    # Flipping passed while the value and threshold stay put: the
+    # stored outcome no longer agrees with its own evidence.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, passed=False) if g.gate == "quote_volume" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "quote_volume"
+               for m in verdict["mismatches"])
+
+
+def test_gate_schema_catches_malformed_ema_signal_value(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    # EMA detail missing keys.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    value = dict(btc.gate("ema_signal").value)
+    del value["fast_last"]
+    btc.gates = [
+        _replace(g, value=value) if g.gate == "ema_signal" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "ema_signal"
+               for m in verdict["mismatches"])
+
+    # EMA detail stored as a string instead of an object.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, value="buy") if g.gate == "ema_signal" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_schema_mismatch"
+               and m.get("gate") == "ema_signal"
+               for m in verdict["mismatches"])
+
+
+def test_stage_manipulation_to_dodge_gate_obligations_is_caught(tmp_path):
+    # Downgrading a ranked symbol to "prefilter" while keeping its
+    # gates: the ranked gates are not evaluated at prefilter, so the
+    # completeness check must flag them as unexpected.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.symbol("BTC-USDT").stage = "prefilter"
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "unexpected_gate"
+               for m in verdict["mismatches"])
+
+    # Upgrading a prefilter filler to "ranked" while keeping only its
+    # prefilter gates: the ranked obligations are missing.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    filler = next(s for s in tampered.symbols
+                  if s.instrument.startswith("F"))
+    filler.stage = "ranked"
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "missing_required_gate"
+               for m in verdict["mismatches"])
+
+    # Changing the stage AND deleting the gates it dodges: the replay
+    # recomputes the true stage from the snapshot, so the stored
+    # stage still mismatches.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.stage = "prefilter"
+    btc.gates = [g for g in btc.gates
+                 if g.gate in {"symbol_format", "instrument_unique",
+                               "allowlist", "ticker_unique",
+                               "spot_live_usdt", "ticker_parseable",
+                               "ticker_values_valid", "spread_finite",
+                               "volume_rank_prefilter"}]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "stage_mismatch" in _verdict_kinds(verdict)
+
+
+def test_duplicated_gate_is_caught(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = btc.gates + [btc.gate("spread")]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "duplicate_gate"
+               for m in verdict["mismatches"])
+
+
+def test_symbol_removed_from_trace_is_caught(tmp_path):
+    # Removing a symbol from the stored trace: the replay still finds
+    # it in the raw feed (extra_symbol — the replay has a symbol the
+    # stored trace lacks), the manifest records the missing trace
+    # representation, and the replay cannot fetch its candles (they
+    # were stored on the removed symbol record).
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.symbols = [s for s in tampered.symbols
+                        if s.instrument != "BTC-USDT"]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "extra_symbol" in _verdict_kinds(verdict)
+    assert "snapshot_manifest_mismatch" in _verdict_kinds(verdict)
+
+
+def test_gate_dependency_violations_are_caught(tmp_path):
+    # data_points recorded while its prerequisite candle_fresh failed.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, passed=False) if g.gate == "candle_fresh" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_dependency_mismatch"
+               and m.get("gate") == "data_points"
+               for m in verdict["mismatches"])
+
+    # volatility recorded while volatility_available failed.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    btc = tampered.symbol("BTC-USDT")
+    btc.gates = [
+        _replace(g, passed=False)
+        if g.gate == "volatility_available" else g
+        for g in btc.gates
+    ]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("kind") == "gate_dependency_mismatch"
+               and m.get("gate") == "volatility"
+               for m in verdict["mismatches"])
+
+# ---------------------------------------------------------------------------
+# R-03 / R-04 / P1-D: the reproduction claim is three separate claims —
+# signal decisions, configuration provenance, and source-SHA binding —
+# and administrative completeness is not reproducibility.
+# ---------------------------------------------------------------------------
+
+def test_config_change_with_no_decision_change_is_detected(tmp_path):
+    # R-03: candle_limit 100 -> 200 changes NO decision and NO
+    # recorded gate value — the limit appears nowhere in the gates,
+    # and the client returns the same rows either way — so the replay
+    # with the tampered config reproduces the stored decisions
+    # exactly. The decision claim therefore stays REPRODUCIBLE, while
+    # the config claim must say INCOMPLETE when the true config is
+    # supplied, and UNBOUND when no expected config is supplied. The
+    # two must never be merged.
+    #
+    # (Not every config field is this invisible: max_symbols_to_analyze
+    # 30 -> 100 with only 9 candidates changes no decision either,
+    # but it IS caught by the decision replay, because the prefilter
+    # rank gate records top_n as its threshold on every symbol. The
+    # class of problem is real — candle_limit proves it — even though
+    # the auditor's example field happens to be self-detecting.)
+    trace, _, _ = _fresh_trace(tmp_path)
+    expected = dict(trace.config)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.config["candle_limit"] = 200
+
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["decision_status"] == "SIGNAL_DECISION_REPRODUCIBLE"
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    verdict = verify_trace_integrity(tampered, expected_config=expected)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["decision_status"] == "SIGNAL_DECISION_REPRODUCIBLE"
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_INCOMPLETE"
+    assert any(m.get("kind") == "config_mismatch"
+               for m in verdict["config_mismatches"])
+    assert any("candle_limit" in m.get("detail", "")
+               for m in verdict["config_mismatches"])
+    assert verdict["evidence_grade"] is False
+
+
+def test_entry_plan_policy_is_compared_not_silently_dropped(tmp_path):
+    # R-03: entry_plan_policy is stored as a string and the replay
+    # cannot reconstruct it. With an expected config its string is
+    # compared like any other field; without one the config claim is
+    # UNBOUND — the field must never vanish silently from provenance.
+    trace, _, _ = _fresh_trace(tmp_path)
+    expected = dict(trace.config)
+    assert trace.config["entry_plan_policy"] is None
+
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.config["entry_plan_policy"] = "EntryPlanPolicy(max_leverage=2)"
+    verdict = verify_trace_integrity(tampered, expected_config=expected)
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_INCOMPLETE"
+    assert any(m.get("kind") == "config_mismatch"
+               and "entry_plan_policy" in m.get("detail", "")
+               for m in verdict["config_mismatches"])
+
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_UNBOUND"
+
+    # The untampered trace with its own config as expected is
+    # configuration-complete — including the None entry-plan policy.
+    verdict = verify_trace_integrity(trace, expected_config=expected)
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_COMPLETE"
+
+
+def test_expected_config_as_a_policy_object(tmp_path):
+    # The caller may pass the live RuntimePolicy instead of a dict.
+    from nebula.runtime import RuntimePolicy
+
+    trace, _, _ = _fresh_trace(tmp_path)
+    policy = RuntimePolicy(bar="1H", candle_limit=100, max_symbols_to_analyze=30,
+                           min_quote_volume=1_000_000, max_spread_pct=.25,
+                           min_volatility_pct=.2, max_volatility_pct=5,
+                           min_listing_age_days=30, min_data_points=51,
+                           fast_ema=3, slow_ema=5)
+    verdict = verify_trace_integrity(trace, expected_config=policy)
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_COMPLETE"
+
+
+def test_source_sha_binding_is_required_for_evidence_grade(tmp_path):
+    # R-04: a well-formed 40-hex SHA alone is never evidence-grade.
+    trace, _, _ = _fresh_trace(tmp_path)
+    expected = dict(trace.config)
+
+    verdict = verify_trace_integrity(trace)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["provenance"] == "PROVENANCE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    # Binding the SHA alone is not enough either: the config is
+    # still unbound.
+    verdict = verify_trace_integrity(trace, expected_source_sha=SOURCE_SHA)
+    assert verdict["provenance"] == "PROVENANCE_BOUND"
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    # All three claims together are evidence-grade.
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA, expected_config=expected)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["decision_status"] == "SIGNAL_DECISION_REPRODUCIBLE"
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_COMPLETE"
+    assert verdict["provenance"] == "PROVENANCE_BOUND"
+    assert verdict["evidence_grade"] is True
+
+
+def test_valid_sha_from_another_real_commit_is_rejected_when_bound(tmp_path):
+    # R-04: the trace carries a well-formed SHA from a different real
+    # commit (dd15cb1a, the PR #31 merge). Without an expected SHA the
+    # decision still reproduces — but the provenance is explicitly
+    # UNBOUND, never a full PASS. With the expected SHA it is
+    # rejected outright.
+    trace, _, _ = _fresh_trace(tmp_path)
+    other_sha = "dd15cb1a69912a78f356d8d127bb7a1a95803b32"
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.source_sha = other_sha
+
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["provenance"] == "PROVENANCE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["provenance"] == "PROVENANCE_MISMATCH"
+    assert "source_sha_mismatch" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+
+def test_complete_cycle_with_failed_replay_is_not_reproducible(tmp_path):
+    # P1-D: flip a stored decision in the database after a clean
+    # cycle. The trace is still recorded, the completion event still
+    # names the cycle, and the SHA is still well-formed — so the
+    # cycle stays administratively complete — but its decisions no
+    # longer reproduce, and the two claims must read differently.
+    import sqlite3
+
+    runtime, state = _runtime(tmp_path, UniverseClient())
+    result = runtime.run_once()
+    cycle_id = result["decision_trace"]["cycle_id"]
+    before = cycle_completion_status(state, cycle_id)
+    assert before["complete"] is True
+    assert before["reproducible"] is True
+
+    raw = sqlite3.connect(str(tmp_path / "trace.sqlite3"))
+    raw.execute("UPDATE decision_trace_symbols SET decision='blocked' "
+                "WHERE cycle_id=? AND instrument='BTC-USDT'", (cycle_id,))
+    raw.commit()
+    raw.close()
+
+    after = cycle_completion_status(state, cycle_id)
+    assert after["trace_recorded"] is True
+    assert after["event_recorded"] is True
+    assert after["evidence_valid"] is True
+    assert after["complete"] is True
+    assert after["reproducible"] is False
+    assert after["reproducibility_status"] == "NOT_REPRODUCIBLE"

@@ -128,22 +128,32 @@ class GateResult:
 
 
 def _recompute_gate(gate: GateResult) -> bool | None:
-    """Re-evaluate one gate from its stored value and threshold."""
+    """Re-evaluate one gate from its stored value and threshold.
+
+    A value that cannot be compared (a string where a number belongs,
+    an exotic type) is uncomputable, never a crash: the gate is
+    reported as not passed. A verifier must never crash on the trace
+    it is checking — a tampered gate must produce a mismatch, not an
+    exception.
+    """
     if gate.comparison == COMPARISON_INFO or gate.passed is None:
         return None
-    if gate.comparison == COMPARISON_GTE:
-        return gate.value is not None and gate.threshold is not None and gate.value >= gate.threshold
-    if gate.comparison == COMPARISON_LTE:
-        return gate.value is not None and gate.threshold is not None and gate.value <= gate.threshold
-    if gate.comparison == COMPARISON_RANGE:
-        return (
-            gate.value is not None
-            and isinstance(gate.threshold, (list, tuple))
-            and len(gate.threshold) == 2
-            and gate.threshold[0] <= gate.value <= gate.threshold[1]
-        )
-    if gate.comparison == COMPARISON_BOOL:
-        return gate.value is True
+    try:
+        if gate.comparison == COMPARISON_GTE:
+            return gate.value is not None and gate.threshold is not None and gate.value >= gate.threshold
+        if gate.comparison == COMPARISON_LTE:
+            return gate.value is not None and gate.threshold is not None and gate.value <= gate.threshold
+        if gate.comparison == COMPARISON_RANGE:
+            return (
+                gate.value is not None
+                and isinstance(gate.threshold, (list, tuple))
+                and len(gate.threshold) == 2
+                and gate.threshold[0] <= gate.value <= gate.threshold[1]
+            )
+        if gate.comparison == COMPARISON_BOOL:
+            return gate.value is True
+    except (TypeError, ValueError, OverflowError):
+        return False
     return False
 
 
@@ -197,6 +207,120 @@ class SymbolTrace:
         return None
 
 
+def _snapshot_hash(rows) -> str:
+    """Canonical SHA-256 of a raw feed list (order-sensitive, key-sorted)."""
+    payload = json.dumps(
+        rows, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def build_snapshot_manifest(raw_instruments, raw_tickers, symbols) -> dict:
+    """Completeness manifest for the raw feed a trace claims to replay (R-01).
+
+    The manifest pins, at trace-build time, everything the replay
+    needs to be *complete* — not just the decisions: how many raw rows
+    there were, their hashes, which symbols have an instrument row, a
+    ticker row, and a trace record, and where the feed is ambiguous
+    (duplicates, rows without an id, tickers without instruments).
+    ``check_snapshot_manifest`` recomputes this from the stored rows
+    and compares it with the stored copy: deleting, adding, or editing
+    one raw row changes a count, a hash, or a mapping entry, so the
+    tampered trace cannot replay clean. The manifest is a consistency
+    check inside the trace, not a signature — it cannot catch a
+    forger who rewrites the manifest to match tampered rows — but it
+    does catch every accidental or partial loss of the snapshot.
+
+    Rows that are not dicts, or dicts without a non-empty string
+    ``instId``, cannot be mapped to a symbol; they are counted under
+    ``unparseable_*_rows`` and must never be read as a symbol.
+    """
+    from collections import Counter
+
+    instruments = [r for r in (raw_instruments or []) if isinstance(r, dict)]
+    tickers = [r for r in (raw_tickers or []) if isinstance(r, dict)]
+    inst_ids = [r.get("instId") for r in instruments]
+    tick_ids = [r.get("instId") for r in tickers]
+    inst_id_strs = [i for i in inst_ids if isinstance(i, str) and i]
+    tick_id_strs = [i for i in tick_ids if isinstance(i, str) and i]
+    inst_counts = Counter(inst_id_strs)
+    tick_counts = Counter(tick_id_strs)
+    trace_ids = {s.instrument for s in (symbols or [])}
+    mapping = {}
+    for inst_id in sorted(set(inst_id_strs)):
+        mapping[inst_id] = {
+            "instrument_rows": inst_counts[inst_id],
+            "ticker_rows": tick_counts.get(inst_id, 0),
+            "has_trace": inst_id in trace_ids,
+        }
+    manifest = {
+        "raw_instrument_count": len(raw_instruments or []),
+        "raw_ticker_count": len(raw_tickers or []),
+        "unparseable_instrument_rows":
+            len(raw_instruments or []) - len(inst_id_strs),
+        "unparseable_ticker_rows":
+            len(raw_tickers or []) - len(tick_id_strs),
+        "raw_instruments_sha256": _snapshot_hash(raw_instruments or []),
+        "raw_tickers_sha256": _snapshot_hash(raw_tickers or []),
+        "duplicate_instrument_ids": sorted(
+            i for i, n in inst_counts.items() if n > 1),
+        "duplicate_ticker_ids": sorted(
+            i for i, n in tick_counts.items() if n > 1),
+        "instruments_without_ticker": sorted(
+            i for i in set(inst_id_strs) if tick_counts.get(i, 0) == 0),
+        "tickers_without_instrument": sorted(
+            i for i in set(tick_id_strs) if inst_counts.get(i, 0) == 0),
+        "symbols_without_trace": sorted(
+            i for i in set(inst_id_strs) if i not in trace_ids),
+        "trace_symbols_without_instrument": sorted(
+            i for i in trace_ids if i not in set(inst_id_strs)),
+        "mapping": mapping,
+    }
+    manifest["manifest_sha256"] = _snapshot_hash(
+        {k: v for k, v in manifest.items()})
+    return manifest
+
+
+def check_snapshot_manifest(trace: "DecisionTrace") -> list[dict]:
+    """Verify the stored snapshot manifest against the stored rows.
+
+    Recomputes the manifest from the trace's own raw feed and symbol
+    list and compares it field by field with the stored copy. A
+    missing manifest, a deleted/added/edited raw row, a duplicate, or
+    a symbol with no trace representation is a mismatch. Must run
+    BEFORE any replay comparison: the replay can only be trusted when
+    the snapshot it replays is provably the one the trace claims.
+    """
+    stored = trace.snapshot_manifest or {}
+    if not stored:
+        return [{
+            "instrument": None, "kind": "snapshot_manifest_missing",
+            "stored": None, "replayed": None,
+            "detail": "trace carries no snapshot manifest; the raw feed "
+                      "cannot be proven complete",
+        }]
+    recomputed = build_snapshot_manifest(
+        trace.raw_instruments, trace.raw_tickers, trace.symbols)
+    mismatches = []
+    for key in sorted(set(stored) | set(recomputed)):
+        if key == "manifest_sha256":
+            continue
+        if stored.get(key) != recomputed.get(key):
+            mismatches.append({
+                "instrument": None, "kind": "snapshot_manifest_mismatch",
+                "stored": stored.get(key), "replayed": recomputed.get(key),
+                "detail": f"snapshot manifest field {key!r} differs from "
+                          "the stored raw feed",
+            })
+    if stored.get("manifest_sha256") != recomputed.get("manifest_sha256"):
+        mismatches.append({
+            "instrument": None, "kind": "snapshot_manifest_mismatch",
+            "stored": stored.get("manifest_sha256"),
+            "replayed": recomputed.get("manifest_sha256"),
+            "detail": "snapshot manifest hash differs from the stored raw feed",
+        })
+    return mismatches
+
+
 @dataclass
 class DecisionTrace:
     """One cycle's full decision trace, including its provenance."""
@@ -216,6 +340,13 @@ class DecisionTrace:
     # A trace without them cannot be replayed and is NOT_REPRODUCIBLE.
     raw_instruments: list = field(default_factory=list)
     raw_tickers: list = field(default_factory=list)
+    # Snapshot completeness manifest (R-01), built at trace-build time
+    # from the raw feed and the symbol list. A trace without one (a
+    # legacy trace) cannot prove its snapshot is complete and is
+    # NOT_REPRODUCIBLE. The manifest is never auto-built on read: a
+    # tampered trace re-serialised from tampered rows must keep its
+    # stale manifest, so the check can catch it.
+    snapshot_manifest: dict = field(default_factory=dict)
     # Evidence status (F-06): "evidence" only when source_sha is a valid
     # 40-hex commit SHA; anything else is recorded as
     # "not_evidence:invalid_source_sha" and must never be presented as
@@ -244,6 +375,7 @@ class DecisionTrace:
             "symbols": [s.to_dict() for s in self.symbols],
             "raw_instruments": list(self.raw_instruments),
             "raw_tickers": list(self.raw_tickers),
+            "snapshot_manifest": dict(self.snapshot_manifest),
             "evidence_status": self.evidence_status,
         }
 
@@ -268,6 +400,7 @@ class DecisionTrace:
             symbols=[SymbolTrace.from_dict(s) for s in raw.get("symbols") or []],
             raw_instruments=list(raw.get("raw_instruments") or []),
             raw_tickers=list(raw.get("raw_tickers") or []),
+            snapshot_manifest=dict(raw.get("snapshot_manifest") or {}),
             evidence_status=evidence,
         )
 
@@ -572,6 +705,200 @@ def verify_metrics(trace: DecisionTrace) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# R-02: gate schema — what a recorded gate is allowed to look like.
+# ---------------------------------------------------------------------------
+# Every gate name maps each comparison it may carry to the (value kind,
+# threshold kind) that comparison requires. Kinds:
+#   "bool"    — a JSON boolean (never an int, never a string);
+#   "number"  — int/float, never bool; "int" — int, never bool;
+#   "pair"    — a 2-list/tuple of numbers (a range threshold);
+#   "dict"    — a JSON object; a trailing "?" allows None as well;
+#   None      — the field must be absent/None.
+# A gate whose value has the wrong type (for example a quote_volume
+# stored as the string "5000000") used to pass every check: the float
+# tolerance comparison coerces the string and calls it equal. The
+# schema check closes that hole — the shape of the evidence is itself
+# evidence.
+_GATE_SCHEMA = {
+    "symbol_format": {COMPARISON_BOOL: ("bool", None)},
+    "instrument_unique": {COMPARISON_BOOL: ("bool", None)},
+    "allowlist": {COMPARISON_BOOL: ("bool", None),
+                  COMPARISON_INFO: (None, None)},
+    "ticker_unique": {COMPARISON_BOOL: ("bool", None)},
+    "spot_live_usdt": {COMPARISON_BOOL: ("bool", None)},
+    "ticker_parseable": {COMPARISON_BOOL: ("bool", None)},
+    "ticker_values_valid": {COMPARISON_BOOL: ("bool", None)},
+    "spread_finite": {COMPARISON_BOOL: ("bool", None)},
+    "volume_rank_prefilter": {COMPARISON_INFO: ("int?", "int?")},
+    "volume_rank_analysis": {COMPARISON_LTE: ("int", "int")},
+    "quote_volume": {COMPARISON_GTE: ("number", "number")},
+    "spread": {COMPARISON_RANGE: ("number", "pair")},
+    "listing_age": {COMPARISON_GTE: ("number", "number")},
+    "candle_fetch": {COMPARISON_BOOL: ("bool", None)},
+    "closed_candles": {COMPARISON_INFO: ("int?", None)},
+    "candle_fresh": {COMPARISON_LTE: ("int?", "int")},
+    "data_points": {COMPARISON_GTE: ("number", "number")},
+    "volatility_available": {COMPARISON_GTE: ("int", "int")},
+    "candle_stage_error": {COMPARISON_BOOL: ("bool", None)},
+    "duplicate_candidate": {COMPARISON_BOOL: ("bool", None)},
+    "candidate_well_formed": {COMPARISON_BOOL: ("bool", None)},
+    "volatility": {COMPARISON_RANGE: ("number", "pair")},
+    "ema_signal": {COMPARISON_INFO: ("dict?", None)},
+    "signal_computed": {COMPARISON_BOOL: ("bool", None)},
+}
+
+_EMA_SIGNAL_KEYS = {
+    "action", "reason", "candle_ts", "fast_last", "slow_last",
+    "fast_prev", "slow_prev",
+}
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _kind_ok(kind, value) -> bool:
+    if kind is None:
+        return value is None
+    if kind == "bool":
+        return isinstance(value, bool)
+    if kind == "bool?":
+        return value is None or isinstance(value, bool)
+    if kind == "number":
+        return _is_number(value)
+    if kind == "number?":
+        return value is None or _is_number(value)
+    if kind == "int":
+        return _is_int(value)
+    if kind == "int?":
+        return value is None or _is_int(value)
+    if kind == "pair":
+        return (isinstance(value, (list, tuple)) and len(value) == 2
+                and all(_is_number(v) for v in value))
+    if kind == "dict":
+        return isinstance(value, dict)
+    if kind == "dict?":
+        return value is None or isinstance(value, dict)
+    return False
+
+
+def _validate_gate_schema(symbol: SymbolTrace, gate: GateResult) -> list[dict]:
+    """Validate one recorded gate's shape (R-02).
+
+    Checks the comparison is one the gate may carry, the value and
+    threshold have the types that comparison requires, an
+    informational gate never claims a pass/fail, an eligibility gate
+    always carries a boolean outcome, and the stored outcome agrees
+    with the outcome recomputed from the stored value and threshold.
+    Returns a list of mismatches (empty when the gate is well-formed).
+    """
+    mismatches = []
+
+    def add(detail):
+        mismatches.append({
+            "instrument": symbol.instrument, "kind": "gate_schema_mismatch",
+            "gate": gate.gate, "stage": symbol.stage, "detail": detail,
+        })
+
+    schema = _GATE_SCHEMA.get(gate.gate)
+    if schema is None:
+        add(f"unknown gate {gate.gate!r} has no recorded schema")
+        return mismatches
+    if gate.comparison not in schema:
+        add(f"comparison {gate.comparison!r} is not valid for gate "
+            f"{gate.gate!r}")
+        return mismatches
+    value_kind, threshold_kind = schema[gate.comparison]
+    if not _kind_ok(value_kind, gate.value):
+        add(f"value {gate.value!r} does not match the required kind "
+            f"{value_kind!r} for gate {gate.gate!r}")
+    if not _kind_ok(threshold_kind, gate.threshold):
+        add(f"threshold {gate.threshold!r} does not match the required "
+            f"kind {threshold_kind!r} for gate {gate.gate!r}")
+    if gate.comparison == COMPARISON_INFO:
+        if gate.passed is not None:
+            add(f"informational gate {gate.gate!r} must have passed None, "
+                f"not {gate.passed!r}")
+    else:
+        if not isinstance(gate.passed, bool):
+            add(f"eligibility gate {gate.gate!r} must carry a boolean "
+                f"outcome, not {gate.passed!r}")
+        elif _recompute_gate(gate) != gate.passed:
+            add(f"stored outcome {gate.passed!r} disagrees with the "
+                f"outcome recomputed from value {gate.value!r} and "
+                f"threshold {gate.threshold!r}")
+    if gate.gate == "ema_signal" and isinstance(gate.value, dict):
+        keys = set(gate.value)
+        if keys != _EMA_SIGNAL_KEYS:
+            add(f"ema_signal value must carry exactly the keys "
+                f"{sorted(_EMA_SIGNAL_KEYS)}, got {sorted(keys)}")
+        else:
+            for key in ("action", "reason"):
+                if not isinstance(gate.value[key], str):
+                    add(f"ema_signal.{key} must be a string, got "
+                        f"{gate.value[key]!r}")
+            if not _is_int(gate.value["candle_ts"]):
+                add("ema_signal.candle_ts must be an integer")
+            for key in ("fast_last", "slow_last", "fast_prev", "slow_prev"):
+                value = gate.value[key]
+                if value is not None and not _is_number(value):
+                    add(f"ema_signal.{key} must be a number or None, got "
+                        f"{value!r}")
+    return mismatches
+
+
+def _validate_gate_dependencies(symbol: SymbolTrace) -> list[dict]:
+    """Validate inter-gate dependencies (R-02).
+
+    Some gates can only exist because an earlier gate passed: data
+    points are only counted on fresh candles, volatility is only
+    available when enough points were counted, a ranked volatility
+    gate only exists for an enriched symbol, and an EMA signal only
+    exists for a symbol whose rank gates all passed. A trace that
+    claims the later gate while denying (or dropping) the earlier one
+    is inconsistent, even if each gate on its own looks well-formed.
+    """
+    mismatches = []
+
+    def add(gate, detail):
+        mismatches.append({
+            "instrument": symbol.instrument,
+            "kind": "gate_dependency_mismatch",
+            "gate": gate, "stage": symbol.stage, "detail": detail,
+        })
+
+    def _passed(name):
+        gate = symbol.gate(name)
+        return gate is not None and gate.passed is True
+
+    if symbol.gate("data_points") is not None and not _passed("candle_fresh"):
+        add("data_points", "data_points recorded without a passing "
+                           "candle_fresh gate")
+    if symbol.gate("volatility_available") is not None \
+            and not _passed("data_points"):
+        add("volatility_available", "volatility_available recorded "
+                                    "without a passing data_points gate")
+    if symbol.gate("volatility") is not None \
+            and not _passed("volatility_available"):
+        add("volatility", "volatility recorded without a passing "
+                          "volatility_available gate")
+    if symbol.gate("ema_signal") is not None \
+            and not _passed("volatility"):
+        add("ema_signal", "ema_signal recorded without a passing "
+                          "volatility gate")
+    fresh = symbol.gate("candle_fresh")
+    if fresh is not None and fresh.passed is True \
+            and symbol.gate("closed_candles") is None:
+        add("candle_fresh", "candle_fresh passed without a closed_candles "
+                            "record")
+    return mismatches
+
+
+# ---------------------------------------------------------------------------
 # F-04 / F-09: required-gate contract per stage
 # ---------------------------------------------------------------------------
 # For every symbol the trace claims a stage for, the gates that stage
@@ -642,6 +969,14 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                 "detail": f"unknown trace stage {symbol.stage!r}",
             })
             continue
+        # R-02: every recorded gate must be well-formed — right types,
+        # a valid comparison, a boolean outcome for eligibility gates,
+        # and an outcome that agrees with its own value/threshold.
+        # A gate that merely *looks* recorded (a string where a number
+        # belongs, a passed flag flipped while the value stayed) must
+        # not pass this check.
+        for gate in symbol.gates:
+            mismatches.extend(_validate_gate_schema(symbol, gate))
         for name in sorted(present - allowed):
             mismatches.append({
                 "instrument": symbol.instrument, "kind": "unexpected_gate",
@@ -693,6 +1028,9 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                 "detail": f"required gate {name} not recorded for stage {symbol.stage}; "
                           "a gate that was not recorded must not be read as passed",
             })
+        # R-02: inter-gate dependencies — a later gate must not claim
+        # success its prerequisite denies or omits.
+        mismatches.extend(_validate_gate_dependencies(symbol))
         # The allowlist gate must be evaluated exactly when the
         # instrument id is well-formed; for a malformed id it is
         # recorded as informational ("not evaluated").
@@ -1001,6 +1339,9 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
         symbols=[traces[key] for key in sorted(traces)],
         raw_instruments=list(instruments),
         raw_tickers=list(tickers),
+        snapshot_manifest=build_snapshot_manifest(
+            instruments, tickers,
+            [traces[key] for key in sorted(traces)]),
         evidence_status=(
             "evidence" if is_valid_source_sha(source_sha)
             else "not_evidence:invalid_source_sha"),
@@ -1115,8 +1456,12 @@ def compare_decisions(trace: DecisionTrace, replayed: DecisionTrace) -> dict:
             "detail": "source SHA differs between stored trace and replay",
         })
     # The entry-plan policy is stored as a string and the replay never
-    # plans entries, so it cannot be reconstructed — it is excluded
-    # from the comparison. Every other config field must match exactly.
+    # plans entries, so it cannot be reconstructed here — it is
+    # excluded from the *decision* comparison. It is NOT excluded
+    # from provenance: verify_trace_integrity compares it as a string
+    # against an expected configuration when one is supplied (R-03),
+    # and reports the configuration UNBOUND when none is. Every other
+    # config field must match exactly.
     compared_config = {
         key: value for key, value in trace.config.items()
         if key != "entry_plan_policy"
@@ -1144,53 +1489,121 @@ def compare_decisions(trace: DecisionTrace, replayed: DecisionTrace) -> dict:
                          replayed.allowlist_sha256),
             "detail": "allowlist version or set hash differs",
         })
+    # R-01: the replayed manifest is computed from the same raw rows,
+    # so a stored manifest that no longer matches its own feed is a
+    # second, independent catch for snapshot tampering.
+    if trace.snapshot_manifest != replayed.snapshot_manifest:
+        mismatches.append({
+            "instrument": None, "kind": "snapshot_manifest_mismatch",
+            "stored": (trace.snapshot_manifest or {}).get("manifest_sha256"),
+            "replayed": (replayed.snapshot_manifest or {}).get("manifest_sha256"),
+            "detail": "snapshot manifest differs between stored trace and replay",
+        })
     return {"mismatches": mismatches,
             "checked": len(set(stored) & set(played))}
 
 
-def verify_trace_integrity(trace, *, expected_source_sha=None) -> dict:
+def _compare_config(stored: dict, expected: dict) -> list[dict]:
+    """Diff a stored trace config against an expected configuration.
+
+    Every field is compared, including ``entry_plan_policy`` as a
+    string — it is never silently excluded from the provenance claim.
+    A difference is a *config* mismatch, not a decision mismatch: a
+    config change that alters no decision is still detected here,
+    while the signal-decision claim stays separate (R-03). The replay
+    cannot reconstruct ``entry_plan_policy`` (it never plans entries),
+    so without an expected policy to compare against, that field's
+    provenance is unbound — it must never be read as verified.
+    """
+    mismatches = []
+    for key in sorted(set(stored) | set(expected)):
+        if stored.get(key) != expected.get(key):
+            mismatches.append({
+                "instrument": None, "kind": "config_mismatch",
+                "stored": stored.get(key), "expected": expected.get(key),
+                "detail": f"configuration field {key!r} differs from the "
+                          "expected configuration",
+            })
+    return mismatches
+
+
+def verify_trace_integrity(trace, *, expected_source_sha=None,
+                           expected_config=None) -> dict:
     """Single choke point: is this stored trace reproducible? (F-01–F-06)
 
-    Runs, in order: source-SHA validity (F-06) and identity against
-    the expected commit when one is given; allowlist version/hash;
-    metric verification from the raw snapshot — including the candle
-    SHA-256 check (F-02) and the full EMA recompute (F-03); the
-    per-stage required-gate contract (F-04/F-09); and the full pipeline
-    replay with its comparison (F-01).
+    Runs, in order: the snapshot-manifest check (R-01); source-SHA
+    validity (F-06) and identity against the expected commit when one
+    is given; allowlist version/hash; metric verification from the raw
+    snapshot — including the candle SHA-256 check (F-02) and the full
+    EMA recompute (F-03); the per-stage required-gate contract
+    (F-04/F-09) with gate schema validation (R-02); and the full
+    pipeline replay with its comparison (F-01).
 
-    Returns {"status": "REPRODUCIBLE" | "NOT_REPRODUCIBLE",
-    "mismatches": [...], "checked": {...}}. A trace is REPRODUCIBLE
-    only when every check runs and reports no mismatch. Any check
-    that cannot run — a missing raw snapshot, missing candles for an
-    analysed symbol, an unparseable configuration — makes the result
+    The result keeps three claims strictly apart (R-03/R-04/P1-D):
+
+    - ``decision_status`` — ``SIGNAL_DECISION_REPRODUCIBLE`` when the
+      replay, the metrics, the gates, and the manifest all agree; the
+      legacy ``status`` field carries the same verdict as
+      ``REPRODUCIBLE`` / ``NOT_REPRODUCIBLE``. A decision can
+      reproduce from the stored snapshot and config even when the
+      config itself is not proven to be the runtime's.
+    - ``config_status`` — ``RUNTIME_CONFIGURATION_COMPLETE`` only when
+      an expected configuration was supplied and the stored config
+      matches it on every field (including ``entry_plan_policy`` as a
+      string); ``RUNTIME_CONFIGURATION_INCOMPLETE`` when it differs;
+      ``RUNTIME_CONFIGURATION_UNBOUND`` when no expected configuration
+      was supplied. A config change that alters no decision (for
+      example ``max_symbols_to_analyze`` 30 -> 100 with only 9
+      candidates) is detected here, not by the decision replay.
+    - ``provenance`` — ``PROVENANCE_BOUND`` only when an expected
+      source SHA was supplied and matches; ``PROVENANCE_UNBOUND``
+      when none was supplied; ``PROVENANCE_MISMATCH`` when the
+      expected SHA was supplied and the trace does not match it. A
+      well-formed 40-hex SHA alone is never evidence-grade: without
+      an expected SHA a stored SHA from a different real commit
+      cannot be detected.
+    - ``evidence_grade`` is True only when all three hold at once:
+      decisions reproduce, the configuration is complete, and the
+      provenance is bound.
+
+    Returns {"status", "decision_status", "config_status",
+    "config_mismatches", "provenance", "evidence_grade",
+    "mismatches", "checked"}. Any check that cannot run — a missing
+    raw snapshot, missing candles for an analysed symbol, an
+    unparseable configuration — makes the decision
     NOT_REPRODUCIBLE with the cause named, never a silent PASS.
-
-    Honest limit: without ``expected_source_sha`` a stored SHA that
-    is well-formed but wrong (a different real commit) cannot be
-    detected — the SHA is checked against itself. Pass the known
-    main-head SHA when the identity of the commit matters.
     """
     from .allowlist import ALLOWLIST_VERSION
 
     if isinstance(trace, dict):
         trace = DecisionTrace.from_dict(trace)
     mismatches: list[dict] = []
+    config_mismatches: list[dict] = []
 
     def add(kind, *, instrument=None, stored=None, replayed=None, detail=""):
         mismatches.append({"instrument": instrument, "kind": kind,
                            "stored": stored, "replayed": replayed,
                            "detail": detail})
 
-    # F-06: the trace must carry a valid commit SHA to count as evidence.
+    # F-06 / R-04: the trace must carry a valid commit SHA to count as
+    # evidence, and for evidence-grade work that SHA must be bound to
+    # an expected commit supplied by the caller. A well-formed SHA
+    # with no expected SHA is provenance-unbound, never a full PASS.
+    provenance = "PROVENANCE_UNBOUND"
     if not is_valid_source_sha(trace.source_sha):
         add("source_sha_invalid", stored=trace.source_sha,
             detail="source_sha is not a valid 40-hex commit SHA; "
                    "this trace is not evidence")
-    elif expected_source_sha is not None \
-            and trace.source_sha != expected_source_sha:
-        add("source_sha_mismatch", stored=trace.source_sha,
-            replayed=expected_source_sha,
-            detail="source_sha does not match the expected commit")
+        if expected_source_sha is not None:
+            provenance = "PROVENANCE_MISMATCH"
+    elif expected_source_sha is not None:
+        if trace.source_sha != expected_source_sha:
+            add("source_sha_mismatch", stored=trace.source_sha,
+                replayed=expected_source_sha,
+                detail="source_sha does not match the expected commit")
+            provenance = "PROVENANCE_MISMATCH"
+        else:
+            provenance = "PROVENANCE_BOUND"
     if not trace.allowlist_version:
         add("allowlist_version_missing",
             detail="allowlist version is empty")
@@ -1208,6 +1621,46 @@ def verify_trace_integrity(trace, *, expected_source_sha=None) -> dict:
             r"[0-9a-f]{64}", trace.allowlist_sha256 or ""):
         add("allowlist_sha_malformed", stored=trace.allowlist_sha256,
             detail="allowlist hash is not a 64-hex SHA-256")
+
+    # R-03: configuration provenance is a separate claim from signal
+    # reproduction. Without an expected configuration the stored
+    # config cannot be proven to be the one the runtime ran with —
+    # that is UNBOUND, not complete, and never a silent PASS. With
+    # one, every field is compared, including entry_plan_policy as a
+    # string: the replay cannot reconstruct it, so the expected
+    # policy is the only thing that can vouch for it.
+    if expected_config is None:
+        config_status = "RUNTIME_CONFIGURATION_UNBOUND"
+        config_mismatches.append({
+            "instrument": None, "kind": "config_provenance_unbound",
+            "stored": None, "expected": None,
+            "detail": "no expected configuration was supplied, so the "
+                      "stored configuration cannot be proven to be the "
+                      "one the runtime ran with",
+        })
+    else:
+        try:
+            expected = (policy_config(expected_config)
+                        if not isinstance(expected_config, dict)
+                        else dict(expected_config))
+        except Exception as exc:
+            config_status = "RUNTIME_CONFIGURATION_INCOMPLETE"
+            config_mismatches.append({
+                "instrument": None, "kind": "config_expected_unparseable",
+                "stored": None, "expected": None,
+                "detail": f"expected configuration could not be read: "
+                          f"{type(exc).__name__}",
+            })
+        else:
+            config_mismatches.extend(
+                _compare_config(trace.config, expected))
+            config_status = (
+                "RUNTIME_CONFIGURATION_INCOMPLETE" if config_mismatches
+                else "RUNTIME_CONFIGURATION_COMPLETE")
+
+    # R-01: the snapshot manifest is checked BEFORE any replay
+    # comparison — a replay of a tampered snapshot proves nothing.
+    mismatches.extend(check_snapshot_manifest(trace))
 
     metrics = verify_metrics(trace)
     for item in metrics["mismatches"]:
@@ -1242,8 +1695,21 @@ def verify_trace_integrity(trace, *, expected_source_sha=None) -> dict:
             mismatches.extend(
                 compare_decisions(trace, replayed["trace"])["mismatches"])
 
+    decision_reproducible = not mismatches
+    decision_status = ("SIGNAL_DECISION_REPRODUCIBLE"
+                       if decision_reproducible else "NOT_REPRODUCIBLE")
+    evidence_grade = bool(
+        decision_reproducible
+        and config_status == "RUNTIME_CONFIGURATION_COMPLETE"
+        and provenance == "PROVENANCE_BOUND")
     return {
-        "status": "NOT_REPRODUCIBLE" if mismatches else "REPRODUCIBLE",
+        "status": "REPRODUCIBLE" if decision_reproducible
+        else "NOT_REPRODUCIBLE",
+        "decision_status": decision_status,
+        "config_status": config_status,
+        "config_mismatches": config_mismatches,
+        "provenance": provenance,
+        "evidence_grade": evidence_grade,
         "mismatches": mismatches,
         "checked": checked,
     }
@@ -1252,9 +1718,10 @@ def verify_trace_integrity(trace, *, expected_source_sha=None) -> dict:
 def cycle_completion_status(state, cycle_id: str) -> dict:
     """One choke point for "is this cycle complete?" (F-05 area).
 
-    A cycle is complete only when BOTH the decision trace is stored
-    AND a ``runtime_cycle_completed`` event names the same cycle_id —
-    and the trace is evidence-grade (valid source SHA). Signals that
+    A cycle is administratively complete only when BOTH the decision
+    trace is stored AND a ``runtime_cycle_completed`` event names the
+    same cycle_id — and the trace is evidence-grade (a valid source
+    SHA, the format-level mark the runtime applies). Signals that
     were persisted before a trace-store failure stay recorded
     (idempotent by instrument/candle/action), but the cycle reads as
     incomplete on every status path: ``run_once`` raises instead of
@@ -1263,6 +1730,16 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
     without its event, is equally incomplete. A partial cycle is never
     read as a success. A corrupt stored trace reads as not recorded,
     with ``trace_corrupt`` set, instead of crashing the reader.
+
+    P1-D: administrative completeness and reproducibility are two
+    different claims and are reported separately. ``complete`` says
+    the paperwork is in place (trace + event + a well-formed SHA);
+    ``reproducible`` says the stored decisions actually reproduce
+    under ``verify_trace_integrity``. A cycle with a complete trace
+    and event whose replay fails is complete=True and
+    reproducible=False — the two must never be read as synonyms, and
+    neither on its own is evidence-grade (that also needs the config
+    provenance and SHA binding of verify_trace_integrity).
     """
     trace_corrupt = False
     try:
@@ -1280,6 +1757,14 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
             break
     evidence_valid = bool(trace) and is_valid_source_sha(
         trace.get("source_sha"))
+    if trace is None:
+        reproducible = False
+        reproducibility_status = (
+            "trace_corrupt" if trace_corrupt else "trace_missing")
+    else:
+        verdict = verify_trace_integrity(trace)
+        reproducible = verdict["status"] == "REPRODUCIBLE"
+        reproducibility_status = verdict["status"]
     return {
         "cycle_id": cycle_id,
         "trace_recorded": trace_recorded,
@@ -1287,4 +1772,6 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
         "event_recorded": event_recorded,
         "evidence_valid": evidence_valid,
         "complete": bool(trace_recorded and event_recorded and evidence_valid),
+        "reproducible": reproducible,
+        "reproducibility_status": reproducibility_status,
     }
