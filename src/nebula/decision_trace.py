@@ -414,6 +414,15 @@ def check_snapshot_manifest(trace: "DecisionTrace") -> list[dict]:
 # the unparseable count, with ``feed_sha256`` rebuilt, was internally
 # consistent and passed every earlier check.
 #
+# PR #34 round 3 P2: the feed label itself is computed from the
+# same recomputed source. ``verify_trace_integrity`` counts the
+# unparseable rows from the raw rows (never from the record's
+# declaration) and reports FEED_COMPLETE_MISMATCH whenever the
+# feed-completeness check fails — precedence MISMATCH >
+# UNPARSEABLE > BOUND/UNBOUND — so a lying record can no longer
+# earn a BOUND or UNBOUND label while its verdict is
+# NOT_REPRODUCIBLE.
+#
 # ``feed_sha256`` is a checksum of the record's own fields only. It
 # proves the record was not partially edited after it was written;
 # it authenticates NOTHING about where the data came from. A
@@ -2140,18 +2149,22 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
       well-formed 40-hex SHA alone is never evidence-grade: without
       an expected SHA a stored SHA from a different real commit
       cannot be detected.
-    - ``feed_status`` — ``FEED_COMPLETE_BOUND`` only when an expected
-      feed was supplied and the trace's feed-completeness record
-      matches it on every identity field (provenance, receipt times,
-      counts, unparseable counts, full id sets, row hashes);
-      ``FEED_COMPLETE_UNBOUND`` when no expected feed was supplied;
-      ``FEED_COMPLETE_MISMATCH`` when the expected feed was supplied
-      and the trace does not match it; ``FEED_COMPLETE_UNPARSEABLE``
-      when the trace's own record honestly declares unparseable rows
-      (M01-34-05) — a feed with rows the runtime could not identify
-      cannot be proven complete, so it is never evidence-grade until
-      the anomaly is resolved, even when everything else reproduces.
-      Precedence: MISMATCH beats UNPARSEABLE beats BOUND/UNBOUND.
+    - ``feed_status`` — ``FEED_COMPLETE_MISMATCH`` when the
+      feed-completeness check itself fails (the record does not
+      match its raw rows), or when a supplied expected feed is
+      unparseable or differs from the trace; ``FEED_COMPLETE_BOUND``
+      only when an expected feed was supplied and the trace's
+      feed-completeness record matches it on every identity field
+      (provenance, receipt times, counts, unparseable counts, full
+      id sets, row hashes); ``FEED_COMPLETE_UNPARSEABLE`` when the
+      raw rows genuinely contain unparseable rows (M01-34-05,
+      counted from the rows, never from the record's declaration) —
+      a feed with rows the runtime could not identify cannot be
+      proven complete, so it is never evidence-grade until the
+      anomaly is resolved, even when everything else reproduces;
+      ``FEED_COMPLETE_UNBOUND`` when no expected feed was supplied
+      and nothing above applies. Precedence: MISMATCH beats
+      UNPARSEABLE beats BOUND/UNBOUND.
       A trace that is internally consistent but was reconstructed
       from a partial feed is UNBOUND: its decisions may reproduce
       from its own snapshot, but its universe is not proven to be
@@ -2271,7 +2284,10 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
     # PR #34: the feed-completeness record is checked BEFORE any
     # replay comparison, alongside the manifest — a replay of a
     # partial snapshot proves nothing about the real universe.
-    mismatches.extend(check_feed_completeness(trace))
+    # The result is kept: the feed label below must never claim
+    # BOUND/UNBOUND when this check failed (P2, audit F-10).
+    feed_mismatches = check_feed_completeness(trace)
+    mismatches.extend(feed_mismatches)
 
     # PR #34: feed binding is a separate claim from signal
     # reproduction, parallel to config provenance (R-03) and SHA
@@ -2292,20 +2308,25 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
     # decisions can still reproduce from the stored snapshot, so it
     # does not add a decision mismatch (that split is a deliberate
     # design decision, flagged for the auditor in the brief).
-    record_unparseable = 0
-    if isinstance(trace.feed_completeness, dict):
-        for key in ("unparseable_instrument_rows",
-                    "unparseable_ticker_rows"):
-            value = trace.feed_completeness.get(key)
-            if isinstance(value, int) and not isinstance(value, bool):
-                record_unparseable += value
-    if expected_feed is None:
-        feed_status = ("FEED_COMPLETE_UNPARSEABLE" if record_unparseable
-                       else "FEED_COMPLETE_UNBOUND")
-    else:
+    # P2 (audit F-10): the feed label has ONE recomputed source of
+    # truth. ``record_unparseable`` is counted from the raw rows by
+    # ``_unparseable_rows()`` — the same helper
+    # ``check_feed_completeness()`` uses — never from the record's
+    # declared counts, because the declaration is exactly what a
+    # lying record falsifies. And the label follows the precedence
+    # MISMATCH > UNPARSEABLE > BOUND/UNBOUND: a failed
+    # feed-completeness check is MISMATCH even when the record's
+    # declared counts would have read BOUND or UNBOUND. The
+    # expected-feed identity comparison still runs for its own
+    # mismatch kinds; only the label precedence changes.
+    record_unparseable = (_unparseable_rows(trace.raw_instruments)
+                          + _unparseable_rows(trace.raw_tickers))
+    feed_expected_bad = False
+    feed_identity_differs = False
+    if expected_feed is not None:
         if not isinstance(expected_feed, dict) or not expected_feed \
                 or _feed_record_well_formed(expected_feed) is not None:
-            feed_status = "FEED_COMPLETE_MISMATCH"
+            feed_expected_bad = True
             add("feed_expected_unparseable",
                 detail="expected feed is not a well-formed "
                        "feed-completeness record; it cannot vouch for "
@@ -2316,7 +2337,7 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
                 if _feed_identity(trace.feed_completeness).get(key)
                 != _feed_identity(expected_feed).get(key))
             if differing:
-                feed_status = "FEED_COMPLETE_MISMATCH"
+                feed_identity_differs = True
                 add("feed_identity_mismatch",
                     stored={k: _feed_identity(trace.feed_completeness).get(k)
                             for k in differing},
@@ -2324,10 +2345,14 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
                               for k in differing},
                     detail="trace feed differs from the independently "
                            f"captured complete feed on: {', '.join(differing)}")
-            elif record_unparseable:
-                feed_status = "FEED_COMPLETE_UNPARSEABLE"
-            else:
-                feed_status = "FEED_COMPLETE_BOUND"
+    if feed_mismatches or feed_expected_bad or feed_identity_differs:
+        feed_status = "FEED_COMPLETE_MISMATCH"
+    elif record_unparseable:
+        feed_status = "FEED_COMPLETE_UNPARSEABLE"
+    elif expected_feed is not None:
+        feed_status = "FEED_COMPLETE_BOUND"
+    else:
+        feed_status = "FEED_COMPLETE_UNBOUND"
 
     # PR #34 round 2 (M01-34-04): classify the instrument/ticker
     # relation of the stored rows. Informational only — legitimate

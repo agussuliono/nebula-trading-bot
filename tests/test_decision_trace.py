@@ -18,7 +18,7 @@ from nebula.decision_trace import (
     cycle_completion_status, is_valid_source_sha,
     MAX_FEED_RECEIPT_SPREAD_MS, replay_decisions,
     replay_pipeline, verify_metrics, verify_trace_integrity,
-    _snapshot_hash,
+    _snapshot_hash, _unparseable_rows,
 )
 from nebula.runtime import ReadOnlyRuntime, RuntimePolicy, RuntimeErrorSafe
 from nebula.state import StateStore
@@ -1871,6 +1871,97 @@ def test_honest_unparseable_feed_has_no_anomaly_mismatch(tmp_path):
     assert verdict["status"] == "REPRODUCIBLE"
     assert "feed_anomaly_metadata_mismatch" not in _verdict_kinds(verdict)
     assert verdict["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert verdict["evidence_grade"] is False
+
+
+def test_lying_unparseable_count_cannot_earn_a_bound_label(tmp_path):
+    # P2 (audit F-10): the feed label used to come from the record's
+    # DECLARED unparseable counts. A record that hides its
+    # unparseable rows (declaring 0 while the raw feed has one, with
+    # the counts adjusted so the accounting still adds up and the
+    # checksum rebuilt) earned FEED_COMPLETE_UNBOUND with no
+    # expected feed — and FEED_COMPLETE_BOUND when the expected feed
+    # was the lying record itself — while the verdict was already
+    # NOT_REPRODUCIBLE. The label is now computed from the raw rows
+    # and any failed feed-completeness check is MISMATCH: precedence
+    # MISMATCH > UNPARSEABLE > BOUND/UNBOUND.
+    trace, _, _ = _fresh_trace(tmp_path, client=_UnparseableClient())
+    honest = trace.feed_completeness
+    assert honest["instrument_count"] == 157
+    assert honest["ticker_count"] == 157
+    assert honest["unparseable_instrument_rows"] == 1
+    assert honest["unparseable_ticker_rows"] == 1
+    lying = _rehashed(dict(
+        honest,
+        unparseable_instrument_rows=0,
+        unparseable_ticker_rows=0,
+        instrument_count=156,
+        ticker_count=156))
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = lying
+    assert _unparseable_rows(tampered.raw_instruments) == 1
+    assert _unparseable_rows(tampered.raw_tickers) == 1
+
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_anomaly_metadata_mismatch" in _verdict_kinds(verdict)
+    assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
+    assert verdict["evidence_grade"] is False
+
+    # The sharpest form of the old bug: the expected feed IS the
+    # lying record, so the identity comparison matches — the old
+    # label read BOUND here. It must read MISMATCH now.
+    verdict = verify_trace_integrity(tampered, expected_feed=dict(lying))
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
+    assert verdict["evidence_grade"] is False
+
+
+def test_recomputed_unparseable_label_has_no_false_positive(tmp_path):
+    # P2, no false positive: an honestly declared unparseable feed
+    # must still read FEED_COMPLETE_UNPARSEABLE — the recomputed
+    # label agrees with the honest declaration on both feeds, and
+    # the label does not flip to MISMATCH merely because
+    # unparseable rows exist. The verdict stays REPRODUCIBLE: the
+    # anomaly is a feed claim, not a decision mismatch.
+    trace, _, _ = _fresh_trace(tmp_path, client=_UnparseableClient())
+    assert _unparseable_rows(trace.raw_instruments) == 1
+    assert _unparseable_rows(trace.raw_tickers) == 1
+    assert check_feed_completeness(trace) == []
+
+    verdict = verify_trace_integrity(trace)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert "feed_anomaly_metadata_mismatch" not in _verdict_kinds(verdict)
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert verdict["evidence_grade"] is False
+
+    verdict = verify_trace_integrity(
+        trace, expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert verdict["evidence_grade"] is False
+
+
+def test_clean_feed_label_precedence_bottom_rungs(tmp_path):
+    # P2, bottom of the precedence chain: a clean feed with no
+    # feed-completeness failure reads UNBOUND with no expected feed
+    # and BOUND when the independently captured feed matches — the
+    # MISMATCH rung only fires when the completeness check itself
+    # fails (or the expected feed is bad/differs).
+    trace, _, _ = _fresh_trace(tmp_path)
+    assert check_feed_completeness(trace) == []
+    assert _unparseable_rows(trace.raw_instruments) == 0
+    assert _unparseable_rows(trace.raw_tickers) == 0
+
+    verdict = verify_trace_integrity(trace)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    verdict = verify_trace_integrity(
+        trace, expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
     assert verdict["evidence_grade"] is False
 
 
