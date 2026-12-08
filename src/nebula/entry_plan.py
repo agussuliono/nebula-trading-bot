@@ -40,8 +40,11 @@ class EntryPlanPolicy:
     # stop/target instead of ATR. Default stays ATR, so every existing
     # caller is unaffected. In fixed_pct mode the stop is stop_pct
     # below entry and the target is target_pct above entry; the
-    # effective reward/risk is target_pct / stop_pct (3 for the frozen
-    # 2% / 6%). The global risk_budget_quote remains a hard cap.
+    # NOMINAL reward/risk is target_pct / stop_pct (3 for the frozen
+    # 2% / 6%), but tick rounding moves the actual stop/target, so
+    # the plan also reports the EFFECTIVE reward/risk computed from
+    # the rounded prices (audit C-01/C-08). The global
+    # risk_budget_quote remains a hard cap.
     stop_mode: str = "atr"
     stop_pct: Decimal = Decimal("2")
     target_pct: Decimal = Decimal("6")
@@ -176,7 +179,7 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
         risk_per_unit_price = price - stop
         raw_target = price + risk_per_unit_price * policy.reward_risk
         target = _floor_step(raw_target, instrument.tick_size)
-        reward_risk_effective = policy.reward_risk
+        reward_risk_nominal = policy.reward_risk
         stop_atr_multiple = policy.stop_atr_multiple
         stop_pct = None
         target_pct = None
@@ -186,7 +189,7 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
         risk_per_unit_price = price - stop
         raw_target = price * (Decimal("1") + policy.target_pct / Decimal("100"))
         target = _floor_step(raw_target, instrument.tick_size)
-        reward_risk_effective = policy.target_pct / policy.stop_pct
+        reward_risk_nominal = policy.target_pct / policy.stop_pct
         stop_atr_multiple = None
         stop_pct = policy.stop_pct
         target_pct = policy.target_pct
@@ -194,6 +197,10 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
         raise EntryPlanError("Stop is not positive and below entry")
     if target <= price:
         raise EntryPlanError("Rounded take-profit is not above entry")
+    # C-01/C-08: the effective reward/risk follows from the ACTUAL
+    # tick-rounded stop/target, never from the nominal percentages or
+    # the policy ratio alone — tick rounding moves both distances.
+    reward_risk_effective = (target - price) / risk_per_unit_price
 
     fee_rate = policy.fee_bps / Decimal("10000")
     slippage_rate = policy.slippage_bps / Decimal("10000")
@@ -224,7 +231,12 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
         "stop_atr_multiple": None if stop_atr_multiple is None else format(stop_atr_multiple, "f"),
         "stop_pct": None if stop_pct is None else format(stop_pct, "f"),
         "target_pct": None if target_pct is None else format(target_pct, "f"),
+        # reward_risk is the EFFECTIVE (actual, post-rounding) ratio;
+        # the nominal ratio is reported separately so the rounding
+        # effect is auditable instead of hidden.
         "reward_risk": format(reward_risk_effective, "f"),
+        "reward_risk_nominal": format(reward_risk_nominal, "f"),
+        "reward_risk_effective": format(reward_risk_effective, "f"),
         "risk_budget_quote": format(policy.risk_budget_quote, "f"),
         "risk_budget_effective_quote": format(risk_budget_effective, "f"),
         "equity_quote": None if equity_quote is None else format(_decimal(equity_quote, "equity_quote"), "f"),

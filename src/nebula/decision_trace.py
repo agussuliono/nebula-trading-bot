@@ -1034,10 +1034,20 @@ def allowlist_sha256() -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+#: Version of the policy-config schema written into every trace.
+#: Version 2 (audit C-05) adds this marker itself: a config carrying
+#: it must also carry every strategy field, so a new-schema trace
+#: that lost its strategy fields is rejected fail-closed instead of
+#: silently defaulting to EMA. A config WITHOUT the marker predates
+#: it: missing strategy fields there are legacy EMA by construction.
+CONFIG_SCHEMA_VERSION = 2
+
+
 def policy_config(policy) -> dict:
     """Serialize a RuntimePolicy so the trace pins the exact configuration."""
     entry_plan = policy.entry_plan_policy
     return {
+        "config_schema_version": CONFIG_SCHEMA_VERSION,
         "bar": policy.bar,
         "candle_limit": policy.candle_limit,
         "max_symbols_to_analyze": policy.max_symbols_to_analyze,
@@ -1166,7 +1176,10 @@ def verify_metrics(trace: DecisionTrace) -> dict:
     trace's strategy is ``bollinger_adx``: action, reason, candle
     timestamp, and all six indicator values are compared.
     """
-    from .scanner import candle_range_volatility, valid_traded_candle_count
+    from .scanner import (
+        candle_range_volatility, signal_candle_traded,
+        valid_traded_candle_count,
+    )
     from .strategy import (
         bollinger_adx_signal_detail, closed_candles, trend_signal_detail,
     )
@@ -1256,6 +1269,13 @@ def verify_metrics(trace: DecisionTrace) -> dict:
                 if points_gate is not None:
                     check(symbol.instrument, "data_points", points_gate.value,
                           valid_traded_candle_count(symbol.candles))
+                # C-07: the signal-candle traded claim is recomputed
+                # from the stored candles, like every other metric.
+                traded_gate = symbol.gate("signal_candle_traded")
+                if traded_gate is not None:
+                    check(symbol.instrument, "signal_candle_traded",
+                          traded_gate.value,
+                          signal_candle_traded(symbol.candles))
                 vol_gate = symbol.gate("volatility")
                 if vol_gate is not None:
                     recomputed, _ = candle_range_volatility(symbol.candles, window=24)
@@ -1371,6 +1391,7 @@ _GATE_SCHEMA = {
     "closed_candles": {COMPARISON_INFO: ("int?", None)},
     "candle_fresh": {COMPARISON_LTE: ("int?", "int")},
     "data_points": {COMPARISON_GTE: ("number", "number")},
+    "signal_candle_traded": {COMPARISON_BOOL: ("bool", None)},
     "volatility_available": {COMPARISON_GTE: ("int", "int")},
     "candle_stage_error": {COMPARISON_BOOL: ("bool", None)},
     "duplicate_candidate": {COMPARISON_BOOL: ("bool", None)},
@@ -1535,10 +1556,20 @@ def _validate_gate_dependencies(symbol: SymbolTrace) -> list[dict]:
     if symbol.gate("data_points") is not None and not _passed("candle_fresh"):
         add("data_points", "data_points recorded without a passing "
                            "candle_fresh gate")
+    if symbol.gate("signal_candle_traded") is not None \
+            and not _passed("data_points"):
+        add("signal_candle_traded", "signal_candle_traded recorded "
+                                    "without a passing data_points gate")
     if symbol.gate("volatility_available") is not None \
             and not _passed("data_points"):
         add("volatility_available", "volatility_available recorded "
                                     "without a passing data_points gate")
+    traded = symbol.gate("signal_candle_traded")
+    if symbol.gate("volatility_available") is not None \
+            and traded is not None and traded.passed is not True:
+        add("volatility_available", "volatility_available recorded "
+                                    "although the signal candle did "
+                                    "not trade")
     if symbol.gate("volatility") is not None \
             and not _passed("volatility_available"):
         add("volatility", "volatility recorded without a passing "
@@ -1583,7 +1614,7 @@ _UNIVERSE_GATES = _PREFILTER_GATES | {"volume_rank_analysis"}
 _ANALYSIS_GATES = _UNIVERSE_GATES | {
     "quote_volume", "spread", "listing_age", "candle_fetch",
     "closed_candles", "candle_fresh", "data_points",
-    "volatility_available", "candle_stage_error",
+    "signal_candle_traded", "volatility_available", "candle_stage_error",
 }
 _RANKED_GATES = _ANALYSIS_GATES | {
     "duplicate_candidate", "candidate_well_formed", "volatility",
@@ -1667,7 +1698,25 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                     required.add("data_points")
                     points = symbol.gate("data_points")
                     if points is not None and points.passed is True:
-                        required.add("volatility_available")
+                        # C-07: a Bollinger+ADX cycle that got past
+                        # data_points must record whether the signal
+                        # candle traded; an EMA cycle never records
+                        # the gate, so its presence there is foreign.
+                        if trace.config.get("strategy") == "bollinger_adx":
+                            required.add("signal_candle_traded")
+                        elif "signal_candle_traded" in present:
+                            mismatches.append({
+                                "instrument": symbol.instrument,
+                                "kind": "unexpected_gate",
+                                "gate": "signal_candle_traded",
+                                "stage": symbol.stage,
+                                "detail": "signal_candle_traded is only "
+                                          "evaluated for the "
+                                          "bollinger_adx strategy",
+                            })
+                        traded = symbol.gate("signal_candle_traded")
+                        if traded is None or traded.passed is True:
+                            required.add("volatility_available")
         if symbol.stage == "ranked":
             required |= {"duplicate_candidate", "candidate_well_formed",
                          "volatility"}
@@ -1761,12 +1810,20 @@ def _policy_from_config(config: dict):
         "min_listing_age_days", "min_data_points", "fast_ema", "slow_ema",
         "max_candle_age_intervals", "max_ticker_age_ms",
     }
-    # Strategy fields are optional: traces written before the Bollinger+ADX
-    # strategy existed carry no strategy field, and are EMA by
-    # construction — the only strategy that existed then. Defaulting
-    # them (instead of failing) keeps those traces replayable; a config
-    # that carries them is still compared exactly by compare_decisions
-    # and by verify_trace_integrity against an expected configuration.
+    # Strategy fields are optional ONLY in a legacy config (no
+    # config_schema_version marker): traces written before the
+    # Bollinger+ADX strategy existed carry no strategy field, and are
+    # EMA by construction — the only strategy that existed then.
+    # Defaulting them (instead of failing) keeps those traces
+    # replayable; a config that carries them is still compared
+    # exactly by compare_decisions and by verify_trace_integrity
+    # against an expected configuration. A config WITH the marker
+    # (schema version 2, audit C-05) must carry every strategy
+    # field: a new-schema trace that lost them is corrupt or
+    # tampered, and defaulting it to EMA would silently rewrite its
+    # strategy — fail closed instead. An unknown marker value is
+    # likewise rejected: this code cannot faithfully replay a schema
+    # it does not understand.
     strategy_defaults = {
         "strategy": "ema",
         "bb_period": 30,
@@ -1779,6 +1836,21 @@ def _policy_from_config(config: dict):
     missing = sorted(fields - set(config))
     if missing:
         raise ValueError(f"trace config is missing fields: {', '.join(missing)}")
+    if "config_schema_version" in config:
+        marker = config["config_schema_version"]
+        if (isinstance(marker, bool) or not isinstance(marker, int)
+                or marker != CONFIG_SCHEMA_VERSION):
+            raise ValueError(
+                f"unsupported config_schema_version {marker!r}; "
+                f"this code replays schema version "
+                f"{CONFIG_SCHEMA_VERSION} or legacy configs without "
+                f"the marker")
+        missing_strategy = sorted(set(strategy_defaults) - set(config))
+        if missing_strategy:
+            raise ValueError(
+                "trace config schema version "
+                f"{CONFIG_SCHEMA_VERSION} is missing strategy fields: "
+                f"{', '.join(missing_strategy)}")
     kwargs = {key: config[key] for key in fields}
     for key, default in strategy_defaults.items():
         kwargs[key] = config.get(key, default)
@@ -1809,7 +1881,7 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
     from .runtime import ReadOnlyRuntime
     from .scanner import (
         build_candidates, candle_range_volatility, rank_candidates,
-        valid_traded_candle_count,
+        signal_candle_traded, valid_traded_candle_count,
     )
     from .strategy import (
         Signal, bollinger_adx_signal_detail, closed_candles,
@@ -1953,6 +2025,18 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
                      f"{policy.min_data_points}")])
             if not points_ok:
                 continue
+            if policy.strategy == "bollinger_adx":
+                # C-07 mirror of the runtime validation gate.
+                traded = signal_candle_traded(fetched)
+                merge_gates(symbol, [GateResult(
+                    "signal_candle_traded", traded, traded, None,
+                    COMPARISON_BOOL,
+                    "" if traded
+                    else "signal candle has no traded volume "
+                         "(latest closed candle is not a valid "
+                         "traded candle)")])
+                if not traded:
+                    continue
             volatility, volatility_points = candle_range_volatility(
                 fetched, window=24)
             vol_ok = volatility_points >= 1
@@ -2205,6 +2289,13 @@ def compare_decisions(trace: DecisionTrace, replayed: DecisionTrace) -> dict:
         key: value for key, value in replayed.config.items()
         if key != "entry_plan_policy"
     })
+    # C-05: a legacy stored config has no schema marker; the replay
+    # always writes the current one. The marker's ABSENCE in a legacy
+    # trace is not a decision difference, so it is normalised away
+    # only then — a stored marker is compared exactly.
+    if "config_schema_version" not in trace.config:
+        compared_config.pop("config_schema_version", None)
+        replayed_config.pop("config_schema_version", None)
     if compared_config != replayed_config:
         differing = sorted(
             key for key in set(compared_config) | set(replayed_config)

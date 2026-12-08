@@ -502,7 +502,14 @@ def test_runtime_bollinger_adx_signals_only_from_lengan_c(tmp_path):
     assert plan["stop_method"] == "fixed_pct"
     assert plan["stop_loss"] == "1057.5"
     assert plan["take_profit"] == "1143.7"
-    assert plan["reward_risk"] == "3"
+    # C-01/C-08: nominal RR is 3, but tick rounding (stop 1057.42 ->
+    # 1057.5, target 1143.74 -> 1143.7) makes the actual ratio
+    # 64.7 / 21.5; the headline reward_risk reports the actual one.
+    assert Decimal(plan["reward_risk_nominal"]) == Decimal("3")
+    assert Decimal(plan["reward_risk_effective"]) == pytest.approx(
+        Decimal("64.7") / Decimal("21.5"), rel=Decimal("1e-20"))
+    assert Decimal(plan["reward_risk"]) == Decimal(
+        plan["reward_risk_effective"])
     assert by_symbol["ETH-USDT"]["candidate_entry_plan"] is None
     trace = _stored_trace(state, result)
     assert trace.config["strategy"] == "bollinger_adx"
@@ -591,8 +598,10 @@ def test_legacy_trace_without_strategy_fields_replays_as_ema(tmp_path):
     result = runtime.run_once()
     trace = _stored_trace(state, result)
     legacy = DecisionTrace.from_dict(trace.to_dict())
-    for key in ("strategy", "bb_period", "bb_std_mult", "adx_period",
-                "adx_threshold"):
+    # A true legacy trace also lacks the C-05 schema marker; with the
+    # marker present, missing strategy fields are rejected instead.
+    for key in ("config_schema_version", "strategy", "bb_period",
+                "bb_std_mult", "adx_period", "adx_threshold"):
         legacy.config.pop(key, None)
     replayed = replay_pipeline(
         instruments=legacy.raw_instruments, tickers=legacy.raw_tickers,

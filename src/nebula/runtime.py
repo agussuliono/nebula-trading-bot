@@ -26,7 +26,7 @@ from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
 from .scanner import (
     MAX_TICKER_AGE_MS, build_candidates, candle_range_volatility,
-    rank_candidates, valid_traded_candle_count,
+    rank_candidates, signal_candle_traded, valid_traded_candle_count,
 )
 from .strategy import Signal, bollinger_adx_signal_detail, closed_candles, trend_signal_detail
 
@@ -348,6 +348,28 @@ class ReadOnlyRuntime:
                         "required": self.policy.min_data_points,
                     })
                     continue
+                if self.policy.strategy == "bollinger_adx":
+                    # C-07: the signal candle itself must have traded.
+                    # data_points alone passes when enough EARLIER
+                    # candles traded, which would let a buy signal be
+                    # computed on a zero-volume signal candle. EMA
+                    # behaviour is unchanged (no gate, no rejection).
+                    traded = signal_candle_traded(candles)
+                    self._merge_gates(symbol, [GateResult(
+                        "signal_candle_traded", traded, traded, None,
+                        COMPARISON_BOOL,
+                        "" if traded
+                        else "signal candle has no traded volume "
+                             "(latest closed candle is not a valid "
+                             "traded candle)")])
+                    if not traded:
+                        data_quality_rejected.append({
+                            "instrument": candidate.inst_id,
+                            "valid_traded_candles": points,
+                            "required": self.policy.min_data_points,
+                            "reason": "signal_candle_not_traded",
+                        })
+                        continue
                 volatility, volatility_points = candle_range_volatility(candles, window=24)
                 vol_ok = volatility_points >= 1
                 self._merge_gates(symbol, [GateResult(

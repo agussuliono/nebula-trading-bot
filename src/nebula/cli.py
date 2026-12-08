@@ -199,6 +199,20 @@ def main():
     args = parser.parse_args()
     if args.execute_demo and args.command != "orchestrate-once":
         parser.error("--execute-demo is only valid with orchestrate-once")
+    # C-04: Lengan C is frozen to the read-only analyze/preflight
+    # paths on 4H bars. Every other command (orchestrate-once above
+    # all, which never reads --strategy and would silently run EMA)
+    # and every other bar is rejected before any state, settings, or
+    # client is touched. The ema default is unchanged everywhere.
+    if args.strategy == "bollinger_adx":
+        if args.command not in {"analyze-once", "preflight-once"}:
+            parser.error(
+                "--strategy bollinger_adx is only valid with "
+                "analyze-once or preflight-once")
+        if args.bar != "4H":
+            parser.error(
+                "--strategy bollinger_adx requires --bar 4H "
+                "(frozen Lengan C preregistration)")
     if (args.plan_risk_quote is None) != (args.plan_max_notional_quote is None):
         parser.error("--plan-risk-quote and --plan-max-notional-quote must be supplied together")
     if args.command not in {"analyze-once", "preflight-once"} and (args.plan_risk_quote is not None or args.plan_max_notional_quote is not None):
