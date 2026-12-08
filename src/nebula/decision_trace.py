@@ -461,6 +461,23 @@ _FEED_IDENTITY_FIELDS = (
 )
 
 
+def _instruments_hash(rows) -> str:
+    """Order-insensitive hash of instrument rows.
+
+    OKX returns the same instrument set in different row order
+    between independent fetches (proven 2026-12-08: identical rows,
+    different order), so the cross-fetch binding sorts by instId
+    first. Content changes still change the hash.
+    """
+    ordered = sorted(
+        rows if isinstance(rows, list) else [],
+        key=lambda r: (r.get("instId") if isinstance(r, dict)
+                       and isinstance(r.get("instId"), str) else "",
+                       json.dumps(r, sort_keys=True,
+                                  separators=(",", ":"), default=str)))
+    return _snapshot_hash(ordered)
+
+
 def _tickers_structural_hash(rows) -> str:
     """Fingerprint of ticker row STRUCTURE, tolerant of market moves.
 
@@ -627,7 +644,7 @@ def build_feed_completeness(raw_instruments, raw_tickers, *,
             len(raw_tickers) - len(
                 [r for r in raw_tickers
                  if isinstance(r.get("instId"), str) and r["instId"]]),
-        "instruments_sha256": _snapshot_hash(raw_instruments),
+        "instruments_sha256": _instruments_hash(raw_instruments),
         "tickers_sha256": _snapshot_hash(raw_tickers),
         "tickers_structural_sha256": _tickers_structural_hash(raw_tickers),
     }
@@ -870,10 +887,10 @@ def check_feed_completeness(trace: "DecisionTrace") -> list[dict]:
             "detail": "stored raw ticker count differs from the "
                       "feed-completeness record",
         })
-    if _snapshot_hash(trace.raw_instruments) != record["instruments_sha256"]:
+    if _instruments_hash(trace.raw_instruments) != record["instruments_sha256"]:
         mismatches.append({
             "instrument": None, "kind": "feed_completeness_mismatch",
-            "stored": _snapshot_hash(trace.raw_instruments),
+            "stored": _instruments_hash(trace.raw_instruments),
             "replayed": record["instruments_sha256"],
             "detail": "stored raw instruments hash differs from the "
                       "feed-completeness record",
