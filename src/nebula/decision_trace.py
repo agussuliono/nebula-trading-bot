@@ -1039,8 +1039,26 @@ def allowlist_sha256() -> str:
 #: it must also carry every strategy field, so a new-schema trace
 #: that lost its strategy fields is rejected fail-closed instead of
 #: silently defaulting to EMA. A config WITHOUT the marker predates
-#: it: missing strategy fields there are legacy EMA by construction.
+#: it: missing strategy fields there are legacy EMA by construction
+#: ONLY when the trace carries no other new-era artifact — see
+#: check_strategy_era(), which supplies the era evidence that does
+#: not depend on this marker alone (reaudit C-05).
 CONFIG_SCHEMA_VERSION = 2
+
+#: The strategy identity a new-era config must carry in full.
+_STRATEGY_FIELDS = ("strategy", "bb_period", "bb_std_mult",
+                    "adx_period", "adx_threshold")
+_STRATEGY_DEFAULTS = {
+    "strategy": "ema",
+    "bb_period": 30,
+    "bb_std_mult": 2.5,
+    "adx_period": 14,
+    "adx_threshold": 25.0,
+}
+#: Gates only the Bollinger+ADX runtime records. Their presence on
+#: any symbol proves the cycle ran the new strategy, whatever the
+#: config claims.
+_BOLLINGER_ERA_GATES = {"bollinger_adx_signal", "signal_candle_traded"}
 
 
 def policy_config(policy) -> dict:
@@ -1790,6 +1808,102 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# C-05 (reaudit): strategy-era evidence beyond the in-config marker
+# ---------------------------------------------------------------------------
+
+def check_strategy_era(trace: DecisionTrace) -> list[dict]:
+    """Fail closed when a new-era trace lost its strategy identity.
+
+    The config_schema_version marker alone cannot prove era: deleting
+    the marker together with the strategy fields used to make a
+    new-era trace read as legacy EMA. Era is therefore proven by ANY
+    new-era artifact the record really carries:
+
+    - the config_schema_version marker;
+    - any strategy field in config (pre-marker PR #36 traces carry
+      all five; a partial set is identity loss, not legacy);
+    - a fixed_pct entry-plan policy string in config (fixed_pct
+      exists only for Lengan C; the CLI sets it only alongside
+      bollinger_adx);
+    - a Bollinger+ADX-only gate (bollinger_adx_signal on ranked
+      symbols, signal_candle_traded on symbols that passed
+      data_points) on any symbol.
+
+    When era evidence exists, the strategy identity must be complete
+    (all five fields); otherwise the trace is NOT_REPRODUCIBLE with
+    the cause named — never silently read as legacy EMA. Gates that
+    contradict a complete config identity (Bollinger gates under an
+    EMA config, an EMA signal gate under a Bollinger config) are
+    likewise mismatches. A trace with no era artifact at all is
+    legacy EMA and keeps its historical replay.
+
+    ``bar == "4H"`` is deliberately NOT era evidence: EMA on 4H is a
+    legitimate configuration, and treating 4H as new-era would break
+    historical EMA 4H replay. The residual is a Bollinger cycle in
+    which no symbol passed data_points (so no era gate was recorded)
+    whose marker and strategy fields were also deleted: nothing in
+    the record then distinguishes it from a legacy EMA cycle, and
+    its all-blocked decisions genuinely reproduce as EMA. No buy can
+    hide that way — a buy requires a ranked symbol, which always
+    carries the bollinger_adx_signal era gate.
+    """
+    config = trace.config if isinstance(trace.config, dict) else {}
+    present_fields = [f for f in _STRATEGY_FIELDS if f in config]
+    bollinger_gate_symbols = [
+        s.instrument for s in trace.symbols
+        if any(g.gate in _BOLLINGER_ERA_GATES for g in s.gates)]
+    ema_gate_symbols = [
+        s.instrument for s in trace.symbols
+        if s.gate("ema_signal") is not None]
+    evidence = []
+    if "config_schema_version" in config:
+        evidence.append("config_schema_version marker")
+    if present_fields:
+        evidence.append(f"strategy fields {present_fields}")
+    plan = config.get("entry_plan_policy")
+    if isinstance(plan, str) and "fixed_pct" in plan:
+        evidence.append("fixed_pct entry-plan policy")
+    if bollinger_gate_symbols:
+        evidence.append(
+            f"Bollinger+ADX gates on {bollinger_gate_symbols}")
+    mismatches = []
+    identity_complete = len(present_fields) == len(_STRATEGY_FIELDS)
+    strategy = config.get("strategy")
+    if evidence and not identity_complete:
+        missing = [f for f in _STRATEGY_FIELDS if f not in config]
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_unidentified",
+            "stored": present_fields, "replayed": None,
+            "detail": "trace carries new-era evidence ("
+                      + "; ".join(evidence)
+                      + f") but its strategy identity is incomplete "
+                        f"(missing {missing}); a new-era trace that "
+                        "lost its strategy identity must not be read "
+                        "as legacy EMA",
+        })
+    if identity_complete and bollinger_gate_symbols \
+            and strategy != "bollinger_adx":
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_contradiction",
+            "stored": strategy, "replayed": "bollinger_adx",
+            "detail": f"Bollinger+ADX gates recorded on "
+                      f"{bollinger_gate_symbols} but config strategy "
+                      f"is {strategy!r}; the gates prove the cycle "
+                      "ran bollinger_adx",
+        })
+    if ema_gate_symbols and strategy == "bollinger_adx":
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_contradiction",
+            "stored": strategy, "replayed": "ema",
+            "detail": f"ema_signal gate recorded on "
+                      f"{ema_gate_symbols} but config strategy is "
+                      "'bollinger_adx'; the runtime records exactly "
+                      "one strategy's signal gate",
+        })
+    return mismatches
+
+
+# ---------------------------------------------------------------------------
 # F-01: replay the actual pipeline from the stored raw snapshot
 # ---------------------------------------------------------------------------
 
@@ -1811,26 +1925,25 @@ def _policy_from_config(config: dict):
         "max_candle_age_intervals", "max_ticker_age_ms",
     }
     # Strategy fields are optional ONLY in a legacy config (no
-    # config_schema_version marker): traces written before the
-    # Bollinger+ADX strategy existed carry no strategy field, and are
-    # EMA by construction — the only strategy that existed then.
-    # Defaulting them (instead of failing) keeps those traces
-    # replayable; a config that carries them is still compared
-    # exactly by compare_decisions and by verify_trace_integrity
-    # against an expected configuration. A config WITH the marker
-    # (schema version 2, audit C-05) must carry every strategy
-    # field: a new-schema trace that lost them is corrupt or
-    # tampered, and defaulting it to EMA would silently rewrite its
-    # strategy — fail closed instead. An unknown marker value is
-    # likewise rejected: this code cannot faithfully replay a schema
-    # it does not understand.
-    strategy_defaults = {
-        "strategy": "ema",
-        "bb_period": 30,
-        "bb_std_mult": 2.5,
-        "adx_period": 14,
-        "adx_threshold": 25.0,
-    }
+    # config_schema_version marker AND no strategy field at all):
+    # traces written before the Bollinger+ADX strategy existed carry
+    # none of them, and are EMA by construction — the only strategy
+    # that existed then. Defaulting them (instead of failing) keeps
+    # those traces replayable; a config that carries them is still
+    # compared exactly by compare_decisions and by
+    # verify_trace_integrity against an expected configuration. A
+    # config WITH the marker (schema version 2, audit C-05) must
+    # carry every strategy field: a new-schema trace that lost them
+    # is corrupt or tampered, and defaulting it to EMA would silently
+    # rewrite its strategy — fail closed instead. The same holds for
+    # a config carrying SOME strategy fields without the marker
+    # (reaudit C-05): partial identity is identity loss, never
+    # legacy, so the missing fields are not defaulted either. An
+    # unknown marker value is likewise rejected: this code cannot
+    # faithfully replay a schema it does not understand. Era
+    # evidence outside the config (Bollinger gates, fixed_pct plan
+    # string) is checked at trace level by check_strategy_era().
+    strategy_defaults = dict(_STRATEGY_DEFAULTS)
     if not isinstance(config, dict):
         raise ValueError("trace config must be a dict")
     missing = sorted(fields - set(config))
@@ -1845,12 +1958,14 @@ def _policy_from_config(config: dict):
                 f"this code replays schema version "
                 f"{CONFIG_SCHEMA_VERSION} or legacy configs without "
                 f"the marker")
+    if "config_schema_version" in config or any(
+            f in config for f in strategy_defaults):
         missing_strategy = sorted(set(strategy_defaults) - set(config))
         if missing_strategy:
             raise ValueError(
-                "trace config schema version "
-                f"{CONFIG_SCHEMA_VERSION} is missing strategy fields: "
-                f"{', '.join(missing_strategy)}")
+                "trace config carries strategy-era evidence (schema "
+                "marker or partial strategy fields) but is missing "
+                f"strategy fields: {', '.join(missing_strategy)}")
     kwargs = {key: config[key] for key in fields}
     for key, default in strategy_defaults.items():
         kwargs[key] = config.get(key, default)
@@ -2529,6 +2644,12 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
     # BOUND/UNBOUND when this check failed (P2, audit F-10).
     feed_mismatches = check_feed_completeness(trace)
     mismatches.extend(feed_mismatches)
+
+    # C-05 (reaudit): strategy-era evidence beyond the in-config
+    # marker. A new-era trace that lost its strategy identity
+    # (marker and strategy fields deleted together) must fail closed
+    # here, before any replay can read it as legacy EMA.
+    mismatches.extend(check_strategy_era(trace))
 
     # PR #34: feed binding is a separate claim from signal
     # reproduction, parallel to config provenance (R-03) and SHA

@@ -48,8 +48,10 @@ class RuntimePolicy:
     # selects the Bollinger(30, 2.5) + ADX(14)>25 + +DI>-DI entry
     # signal. Default stays "ema": every existing caller, test, and
     # stored trace keeps the EMA 20/50 behaviour. The signal functions
-    # are timeframe-agnostic; the frozen 4H rule is satisfied by
-    # configuring bar="4H" alongside this strategy.
+    # are timeframe-agnostic; the frozen 4H rule is enforced in
+    # __post_init__ (audit C-04): bollinger_adx on any other bar is
+    # rejected, so no caller — CLI, preflight, or programmatic — can
+    # run it off the frozen timeframe.
     strategy: str = "ema"
     bb_period: int = 30
     bb_std_mult: float = 2.5
@@ -87,6 +89,11 @@ class RuntimePolicy:
         if self.strategy == "bollinger_adx" and self.min_data_points < 51:
             raise ValueError(
                 "bollinger_adx requires min_data_points >= 51 (backtest warm-up)")
+        if self.strategy == "bollinger_adx" and self.bar != "4H":
+            raise ValueError(
+                "bollinger_adx is frozen to 4H bars "
+                "(Lengan C preregistration 2026-12-08); "
+                f"bar must be '4H', got {self.bar!r}")
         numeric = (self.min_quote_volume, self.max_spread_pct,
                    self.min_volatility_pct, self.max_volatility_pct)
         if not all(math.isfinite(x) for x in numeric):

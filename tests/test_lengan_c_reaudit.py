@@ -668,3 +668,161 @@ def test_adx_seed_requires_more_than_14_valid_dx():
             assert impl_adx[34] == pytest.approx(100.0)
         else:
             assert all(v is None for v in impl_adx)
+
+
+# ---------------------------------------------------------------------------
+# C-04 (reaudit) — RuntimePolicy itself locks bollinger_adx to 4H
+# ---------------------------------------------------------------------------
+
+def test_runtime_policy_bollinger_adx_requires_4h_bar():
+    # The CLI guard was exact, but the policy object itself accepted
+    # the frozen strategy on any bar programmatically.
+    with pytest.raises(ValueError, match="4H"):
+        RuntimePolicy(strategy="bollinger_adx", bar="1H")
+    with pytest.raises(ValueError, match="4H"):
+        RuntimePolicy(strategy="bollinger_adx", bar="1D")
+    assert RuntimePolicy(strategy="bollinger_adx", bar="4H").bar == "4H"
+    # EMA is unchanged on every supported bar.
+    for bar in ("1H", "4H", "1D"):
+        assert RuntimePolicy(strategy="ema", bar=bar).strategy == "ema"
+    assert RuntimePolicy().strategy == "ema"
+    assert RuntimePolicy().bar == "1H"
+
+
+def test_policy_from_config_bollinger_wrong_bar_rejected():
+    # A stored config claiming bollinger_adx on 1H cannot be replayed
+    # faithfully — the policy rebuild must reject it, not run it.
+    config = policy_config(RuntimePolicy(strategy="bollinger_adx", bar="4H"))
+    config["bar"] = "1H"
+    with pytest.raises(ValueError, match="4H"):
+        _policy_from_config(config)
+
+
+# ---------------------------------------------------------------------------
+# C-05 (reaudit) — era evidence beyond the in-config marker
+# ---------------------------------------------------------------------------
+
+_STRATEGY_IDENTITY_KEYS = ("config_schema_version", "strategy", "bb_period",
+                           "bb_std_mult", "adx_period", "adx_threshold")
+
+
+def _era_kinds(verdict):
+    return [m["kind"] for m in verdict["mismatches"]
+            if m["kind"].startswith("strategy_era")]
+
+
+def test_marker_and_strategy_fields_removed_together_fail_closed(tmp_path):
+    # The reaudit hole: marker AND strategy identity deleted together
+    # must not read as legacy EMA when the trace still carries
+    # new-era artifacts (Bollinger gates on progressed symbols).
+    runtime, state = _runtime(tmp_path, _FakeClient())
+    trace = _stored_trace(state, runtime.run_once())
+    assert trace.symbol("BTC-USDT").gate("bollinger_adx_signal") is not None
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    for key in _STRATEGY_IDENTITY_KEYS:
+        tampered.config.pop(key, None)
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_unidentified" in _era_kinds(verdict)
+    detail = next(m["detail"] for m in verdict["mismatches"]
+                  if m["kind"] == "strategy_era_unidentified")
+    assert "legacy" in detail
+
+
+def test_pre_marker_bollinger_trace_reproducible(tmp_path):
+    # PR #36-era trace: strategy fields present, marker not yet
+    # written. Identity is complete, so it must still reproduce.
+    runtime, state = _runtime(tmp_path, _FakeClient())
+    trace = _stored_trace(state, runtime.run_once())
+    pre_marker = DecisionTrace.from_dict(trace.to_dict())
+    del pre_marker.config["config_schema_version"]
+    verdict = verify_trace_integrity(pre_marker, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["mismatches"] == []
+
+
+def test_partial_strategy_fields_without_marker_rejected(tmp_path):
+    # Marker and strategy deleted, parameter fields left behind:
+    # partial identity is era evidence without identity — reject at
+    # both the config rebuild and the trace verdict.
+    config = policy_config(RuntimePolicy(strategy="bollinger_adx", bar="4H"))
+    del config["config_schema_version"]
+    del config["strategy"]
+    with pytest.raises(ValueError, match="strategy"):
+        _policy_from_config(config)
+    runtime, state = _runtime(tmp_path, _FakeClient())
+    trace = _stored_trace(state, runtime.run_once())
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    del tampered.config["config_schema_version"]
+    del tampered.config["strategy"]
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_unidentified" in _era_kinds(verdict)
+
+
+def test_fixed_pct_plan_string_is_era_evidence(tmp_path):
+    # fixed_pct exists only for Lengan C. Even with the era gates
+    # also removed, the plan-policy string in config proves the
+    # trace is new-era; without strategy identity it must fail
+    # closed instead of reading as legacy EMA.
+    runtime, state = _runtime(tmp_path, _FakeClient())
+    trace = _stored_trace(state, runtime.run_once())
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    for key in _STRATEGY_IDENTITY_KEYS:
+        tampered.config.pop(key, None)
+    for symbol in tampered.symbols:
+        symbol.gates = [g for g in symbol.gates
+                        if g.gate not in ("bollinger_adx_signal",
+                                          "signal_candle_traded")]
+    tampered.config["entry_plan_policy"] = str(_fixed_pct_policy())
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_unidentified" in _era_kinds(verdict)
+
+
+def test_bollinger_gates_contradict_ema_config_identity(tmp_path):
+    runtime, state = _runtime(tmp_path, _FakeClient())
+    trace = _stored_trace(state, runtime.run_once())
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.config["strategy"] = "ema"
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_contradiction" in _era_kinds(verdict)
+
+
+def test_ema_gate_contradicts_bollinger_config_identity(tmp_path):
+    runtime, state = _runtime(tmp_path, _FakeClient(), strategy="ema")
+    trace = _stored_trace(state, runtime.run_once())
+    assert trace.symbol("BTC-USDT").gate("ema_signal") is not None
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.config["strategy"] = "bollinger_adx"
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_contradiction" in _era_kinds(verdict)
+
+
+def test_all_blocked_bollinger_trace_without_era_artifacts_residual(tmp_path):
+    # Residual pin (documented in the reaudit-2 brief): a Bollinger
+    # cycle where NO symbol passed data_points records no era gate;
+    # with marker + strategy fields also deleted and no fixed_pct
+    # plan string, nothing in the record distinguishes it from a
+    # legacy EMA cycle, and its (all-blocked) decisions genuinely
+    # reproduce as EMA. No buy can hide this way — a buy requires a
+    # ranked symbol, which always carries the bollinger_adx_signal
+    # era gate. This test pins the residual so any future tightening
+    # (e.g. treating bar=4H as era evidence, which would break
+    # legitimate legacy EMA 4H replay) is a deliberate change.
+    client = _FakeClient()
+    client.series = {"FOO-USDT": _hold_closes(), "BAR-USDT": _hold_closes()}
+    runtime, state = _runtime(tmp_path, client)
+    trace = _stored_trace(state, runtime.run_once())
+    for symbol in trace.symbols:
+        assert symbol.gate("bollinger_adx_signal") is None
+        assert symbol.gate("signal_candle_traded") is None
+        assert symbol.decision == "blocked"
+    stripped = DecisionTrace.from_dict(trace.to_dict())
+    for key in _STRATEGY_IDENTITY_KEYS:
+        stripped.config.pop(key, None)
+    verdict = verify_trace_integrity(stripped, expected_source_sha=SOURCE_SHA)
+    assert _era_kinds(verdict) == []
+    assert verdict["status"] == "REPRODUCIBLE"

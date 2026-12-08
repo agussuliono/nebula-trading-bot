@@ -578,7 +578,7 @@ def test_runtime_policy_rejects_invalid_strategy_config():
     with pytest.raises(ValueError):
         RuntimePolicy(strategy="bogus")
     with pytest.raises(ValueError):
-        RuntimePolicy(strategy="bollinger_adx", min_data_points=50)
+        RuntimePolicy(strategy="bollinger_adx", bar="4H", min_data_points=50)
     with pytest.raises(ValueError):
         RuntimePolicy(bb_period=1)
     with pytest.raises(ValueError):
