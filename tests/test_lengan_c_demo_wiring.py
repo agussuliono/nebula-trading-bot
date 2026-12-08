@@ -898,3 +898,200 @@ def test_startup_canceled_oco_without_exit_requested_still_blocks(tmp_path):
     result = _startup_exit_scenario(tmp_path, with_exit_requested=False)
     assert result["status"] == "blocked_reconciliation_failure", result
     assert result["entry_authorized"] is False
+
+
+# ---------------------------------------------------------------------------
+# PR #37 re-audit 2 PARTIAL fixes: clock skew, exit_requested resume,
+# _inject_equity TypeError
+# ---------------------------------------------------------------------------
+
+def _seed_protection(state, status="canceled"):
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (OWNER, "BTC-USDT", "NBPTEST", "0.1", "1143.7", "1057.5",
+             status))
+
+
+def _corrupt_risk_plan(state):
+    with state._connect() as db:
+        db.execute(
+            "UPDATE intents SET risk_plan_json='{corrupt' "
+            "WHERE client_order_id=?", (OWNER,))
+
+
+def test_exit_bid_small_clock_skew_within_tolerance_accepted(tmp_path):
+    # C03-03 skew: exchange clock slightly ahead of local must not
+    # block the exit (pre- and post-cancel validation alike).
+    client = _ExitClient(_exit_closes())
+    client.ticker_ts = NOW_MS + 1_000
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+
+
+def test_exit_bid_skew_appearing_after_cancel_still_sells(tmp_path):
+    # Auditor scenario: first bid passes, OCO canceled, second ticker
+    # slightly ahead of local clock — the position must not be left
+    # unprotected by an absolute future-timestamp rejection.
+    class SkewAfterCancelClient(_ExitClient):
+        def __init__(self, closes):
+            super().__init__(closes)
+            self.ticker_calls = 0
+
+        def get_tickers(self):
+            self.ticker_calls += 1
+            self.ticker_ts = (NOW_MS - 1_000 if self.ticker_calls == 1
+                              else NOW_MS + 1_500)
+            return super().get_tickers()
+
+    client = SkewAfterCancelClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+    orders = _FakeOrders.instances[-1]
+    assert any(c[0] == "submit" and c[1]["side"] == "sell"
+               for c in orders.calls)
+
+
+def test_exit_bid_future_beyond_skew_tolerance_never_cancels(tmp_path):
+    client = _ExitClient(_exit_closes())
+    client.ticker_ts = NOW_MS + 2_001
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_blocked_no_price", result
+    protection = _FakeProtection.instances[-1]
+    assert not any(c[0] == "cancel_oco" for c in protection.calls)
+
+
+@pytest.mark.parametrize("ticker_ts,expected", [
+    (NOW_MS - 30_000, "sma_exit_closed"),
+    (NOW_MS - 30_001, "sma_exit_blocked_no_price"),
+])
+def test_exit_bid_freshness_max_age_retained(tmp_path, ticker_ts,
+                                             expected):
+    # Skew tolerance never extends the positive-age freshness bound.
+    client = _ExitClient(_exit_closes())
+    client.ticker_ts = ticker_ts
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == expected, result
+    if expected == "sma_exit_blocked_no_price":
+        protection = _FakeProtection.instances[-1]
+        assert not any(c[0] == "cancel_oco" for c in protection.calls)
+
+
+def test_resume_from_exit_requested_when_risk_plan_unreadable(tmp_path):
+    # C03-05 resume: durable exit_requested + verified-canceled OCO
+    # resumes even when the entry risk plan can no longer be read
+    # (previously misread as EMA and the exit never resumed).
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ExitInProgressRecovery)
+    _seed_position(state)
+    _seed_protection(state, status="canceled")
+    state.record_exit_requested(OWNER, "BTC-USDT", NOW_MS - BAR_MS)
+    _corrupt_risk_plan(state)
+    _FakeProtection.finalize_released = False
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+    orders = _FakeOrders.instances[-1]
+    assert any(c[0] == "submit" and c[1]["side"] == "sell"
+               for c in orders.calls)
+
+
+def test_resume_legacy_position_without_exit_requested_never_exits(
+        tmp_path):
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ExitInProgressRecovery)
+    _seed_position(state, strategy=None)
+    _seed_protection(state, status="canceled")
+    _FakeProtection.finalize_released = False
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "existing_position_not_yet_flat", result
+    assert result["order_submission_attempts"] == 0
+    assert not _FakeOrders.instances or \
+        not _FakeOrders.instances[-1].calls
+
+
+@pytest.mark.parametrize("requested_owner,requested_instrument", [
+    ("NBEOTHER000000000000001", "BTC-USDT"),
+    (OWNER, "ETH-USDT"),
+])
+def test_resume_exit_requested_for_other_owner_or_instrument_ignored(
+        tmp_path, requested_owner, requested_instrument):
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ExitInProgressRecovery)
+    _seed_position(state)
+    _seed_protection(state, status="canceled")
+    state.record_exit_requested(requested_owner, requested_instrument,
+                                NOW_MS - BAR_MS)
+    _corrupt_risk_plan(state)
+    _FakeProtection.finalize_released = False
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "existing_position_not_yet_flat", result
+    assert result["order_submission_attempts"] == 0
+    assert not _FakeOrders.instances or \
+        not _FakeOrders.instances[-1].calls
+
+
+def test_resume_exit_requested_requires_canceled_protection(tmp_path):
+    # exit_requested alone does not resume while protection is not
+    # verified canceled (and the owner marker is unreadable).
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ExitInProgressRecovery)
+    _seed_position(state)
+    _seed_protection(state, status="active")
+    state.record_exit_requested(OWNER, "BTC-USDT", NOW_MS - BAR_MS)
+    _corrupt_risk_plan(state)
+    _FakeProtection.finalize_released = False
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "existing_position_not_yet_flat", result
+    assert result["order_submission_attempts"] == 0
+    assert not _FakeOrders.instances or \
+        not _FakeOrders.instances[-1].calls
+
+
+def test_inject_equity_non_dataclass_policy_fails_closed(tmp_path):
+    # A non-dataclass policy carrying equity_quote must raise
+    # ExecutionOrchestrationError, not an uncaught TypeError from
+    # dataclasses.replace that kills the whole cycle.
+    from nebula.orchestrator import ExecutionOrchestrationError
+    orchestrator, _, runtime = _orchestrator(tmp_path)
+    runtime.policy = SimpleNamespace(strategy="bollinger_adx",
+                                     equity_quote=None)
+    with pytest.raises(ExecutionOrchestrationError):
+        orchestrator._inject_equity(Decimal("10000"))
+
+
+def test_inject_equity_failure_blocks_entry_not_exit_monitoring(
+        tmp_path):
+    # Entry fails closed, but recovery/exit monitoring still runs.
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, runtime = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    runtime.policy = SimpleNamespace(strategy="bollinger_adx",
+                                     equity_quote=None)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+
+    orchestrator2, _, runtime2 = _orchestrator(tmp_path)
+    runtime2.policy = SimpleNamespace(strategy="bollinger_adx",
+                                      equity_quote=None)
+    result2 = orchestrator2.run_once(execute=True)
+    assert result2["status"] == "equity_observation_failed", result2
+    assert result2["order_submission_attempts"] == 0

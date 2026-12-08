@@ -4,6 +4,7 @@ Default operation is shadow-only. Demo order execution requires an explicit
 caller opt-in plus every existing Settings, account, startup, portfolio-risk,
 position-lock, and OCO protection gate. This module never supports live trading.
 """
+from dataclasses import is_dataclass as _is_dataclass
 from dataclasses import replace as _dataclass_replace
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -12,6 +13,14 @@ import time
 from .config import SafetyError
 from .entry_plan import EntryPlanPolicy
 from .runtime import ReadOnlyRuntime, RuntimePolicy
+
+# C03-03 clock-skew tolerance for exit ticker timestamps. The OKX
+# client exposes no server-time endpoint, so a small explicit
+# tolerance is safer than adding a new time-sync call path. 2s is
+# far above NTP-disciplined clock error (sub-second) and 1/15 of
+# the 30s freshness bound; it only forgives a negative age (clamped
+# to zero) and never extends the positive-age freshness bound.
+EXIT_TICKER_CLOCK_SKEW_TOLERANCE_MS = 2_000
 
 
 class ExecutionOrchestrationError(RuntimeError):
@@ -164,8 +173,21 @@ class ExecutionOrchestrator:
             raise ExecutionOrchestrationError(
                 "Bollinger runtime policy has no equity_quote field; "
                 "refusing to size without the equity cap")
-        self.runtime.policy = _dataclass_replace(
-            policy, equity_quote=equity)
+        if not _is_dataclass(policy) or isinstance(policy, type):
+            # A non-dataclass policy carrying equity_quote would make
+            # dataclasses.replace raise an uncaught TypeError and
+            # kill the cycle before recovery/exit monitoring. Fail
+            # closed for entry instead, exactly like a missing field.
+            raise ExecutionOrchestrationError(
+                "Bollinger runtime policy is not a dataclass; "
+                "refusing to size without the equity cap")
+        try:
+            self.runtime.policy = _dataclass_replace(
+                policy, equity_quote=equity)
+        except (TypeError, ValueError) as exc:
+            raise ExecutionOrchestrationError(
+                "Bollinger runtime policy rejected equity injection; "
+                "refusing to size without the equity cap") from exc
 
     def _now_ms(self):
         """Cycle clock: the runtime's clock when it has one."""
@@ -178,9 +200,14 @@ class ExecutionOrchestrator:
         """Fresh, sane limit price for the SMA-exit sell (C03-03).
 
         Validates the ticker BEFORE it is used for anything: bid
-        positive/finite, timestamp present, not in the future, and
-        within market_data_max_age_ms. Raises ValueError otherwise;
-        the caller must not cancel the OCO on a failed validation.
+        positive/finite, timestamp present, not in the future beyond
+        EXIT_TICKER_CLOCK_SKEW_TOLERANCE_MS, and effective age within
+        market_data_max_age_ms. A small negative age (exchange clock
+        slightly ahead of local) is clamped to zero so a persistent
+        skew cannot strand a position whose OCO was already canceled
+        on an earlier, passing validation; the positive-age bound is
+        never extended. Raises ValueError otherwise; the caller must
+        not cancel the OCO on a failed validation.
         """
         tickers = self.client.get_tickers()
         ticker = next((row for row in tickers
@@ -197,9 +224,11 @@ class ExecutionOrchestrator:
         age_ms = self._now_ms() - int(ts_raw)
         max_age = getattr(self.settings, "market_data_max_age_ms",
                           30_000)
-        if age_ms < 0:
+        if age_ms < -EXIT_TICKER_CLOCK_SKEW_TOLERANCE_MS:
             raise ValueError("exit ticker timestamp is in the future")
-        if age_ms > max_age:
+        # Effective age: small negative skew clamps to zero; the
+        # freshness maximum itself is unchanged.
+        if max(age_ms, 0) > max_age:
             raise ValueError("exit ticker is stale")
         from .instruments import SpotInstrument
         spec = SpotInstrument.from_okx(
@@ -217,6 +246,43 @@ class ExecutionOrchestrator:
             return "ema"
         strategy = (risk_plan or {}).get("strategy")
         return strategy if strategy in {"ema", "bollinger_adx"} else "ema"
+
+    def _valid_exit_requested(self, owner, instrument):
+        """Durable exit decision bound to this owner+instrument.
+
+        C03-05 resume: a valid record is itself proof the SMA exit
+        was decided for this locked position, so resuming must not
+        depend on re-reading the entry risk plan — a corrupt or
+        missing plan previously read as EMA and stranded the
+        unprotected position. Anything malformed or bound to another
+        instrument returns None (fail-closed).
+        """
+        if not owner or not instrument:
+            return None
+        try:
+            requested = self.state.get_exit_requested(owner)
+        except Exception:
+            return None
+        if not isinstance(requested, dict):
+            return None
+        if requested.get("instrument") != instrument:
+            return None
+        if requested.get("strategy") not in (None, "bollinger_adx"):
+            return None
+        candle_ts = requested.get("candle_ts")
+        if (not isinstance(candle_ts, int)
+                or isinstance(candle_ts, bool) or candle_ts <= 0):
+            return None
+        return requested
+
+    def _protection_verified_canceled(self, owner):
+        """Durable protection intent exists and is verified canceled."""
+        try:
+            intent = self.state.get_protection_intent(owner)
+        except Exception:
+            return False
+        return (isinstance(intent, dict)
+                and intent.get("status") == "canceled")
 
     def _evaluate_sma_exit(self, instrument):
         """Evaluate close < SMA30 on the latest closed 4H candle.
@@ -678,35 +744,51 @@ class ExecutionOrchestrator:
                     # C-03 continuation: a partial SMA exit can leave
                     # inventory with the OCO already canceled. Resume
                     # selling the remainder instead of leaving the
-                    # position unprotected with no next step. Owner
-                    # marker decides (C03-01), not the scan strategy.
+                    # position unprotected with no next step.
+                    # exit_requested is read FIRST (C03-05): a valid
+                    # record bound to the locked owner+instrument with
+                    # protection verified canceled resumes on its own,
+                    # without depending on re-reading the entry risk
+                    # plan (corrupt/missing plan read as EMA and
+                    # stranded the position). Unknown-order checks
+                    # remain startup recovery's, which is what issued
+                    # this exit-in-progress status. Otherwise the
+                    # owner marker decides (C03-01), not scan strategy.
                     # A durable exit_requested means the exit decision
                     # was already made and protection is gone, so the
                     # resume does not re-litigate the SMA condition.
-                    if (owner and self._position_strategy(owner)
-                            == "bollinger_adx"):
+                    if owner:
                         lock = self.state.get_position_lock() or {}
                         instrument = lock.get("instrument")
-                        try:
-                            inventory = protection.position_inventory(
-                                owner)
-                        except Exception:
-                            inventory = Decimal("0")
-                        if inventory > 0:
-                            triggered, evaluation = \
-                                self._evaluate_sma_exit(instrument)
-                            requested = self.state.get_exit_requested(
-                                owner)
-                            if triggered or requested is not None:
-                                if not evaluation.get("candle_ts"):
-                                    evaluation = {
-                                        **evaluation,
-                                        "candle_ts": (
-                                            requested or {}).get(
-                                                "candle_ts")}
-                                stage = "sma_exit_resume"
-                                return self._execute_sma_exit(
-                                    owner, instrument, evaluation)
+                        requested = (
+                            self._valid_exit_requested(owner, instrument)
+                            if lock.get("owner_client_order_id") == owner
+                            else None)
+                        requested_resume = (
+                            requested is not None
+                            and self._protection_verified_canceled(owner))
+                        if (requested_resume
+                                or self._position_strategy(owner)
+                                == "bollinger_adx"):
+                            try:
+                                inventory = protection.position_inventory(
+                                    owner)
+                            except Exception:
+                                inventory = Decimal("0")
+                            if inventory > 0:
+                                triggered, evaluation = \
+                                    self._evaluate_sma_exit(instrument)
+                                if (requested_resume or triggered
+                                        or requested is not None):
+                                    if not evaluation.get("candle_ts"):
+                                        evaluation = {
+                                            **evaluation,
+                                            "candle_ts": (
+                                                requested or {}).get(
+                                                    "candle_ts")}
+                                    stage = "sma_exit_resume"
+                                    return self._execute_sma_exit(
+                                        owner, instrument, evaluation)
                     return {
                         "mode": "demo_execution",
                         "status": "existing_position_not_yet_flat",
