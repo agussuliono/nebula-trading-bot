@@ -14,9 +14,11 @@ import pytest
 from nebula.decision_trace import (
     DecisionTrace, build_feed_completeness, build_snapshot_manifest,
     candles_sha256, check_feed_completeness, check_gate_completeness,
-    check_snapshot_manifest, compare_decisions,
-    cycle_completion_status, is_valid_source_sha, replay_decisions,
+    check_snapshot_manifest, classify_feed_relations, compare_decisions,
+    cycle_completion_status, is_valid_source_sha,
+    MAX_FEED_RECEIPT_SPREAD_MS, replay_decisions,
     replay_pipeline, verify_metrics, verify_trace_integrity,
+    _snapshot_hash,
 )
 from nebula.runtime import ReadOnlyRuntime, RuntimePolicy, RuntimeErrorSafe
 from nebula.state import StateStore
@@ -647,7 +649,12 @@ def test_source_sha_validation_and_evidence_marking(tmp_path):
 
 def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
     # Success path: result, event, and trace all agree the cycle is
-    # complete — and the trace is evidence-grade.
+    # complete — and its decisions reproduce. PR #34 round 2: the
+    # status now also carries the feed claim next to reproducibility,
+    # so REPRODUCIBLE is never displayed on its own as a pass. Here
+    # no expected feed was captured, so the feed reads UNBOUND and
+    # the cycle is NOT evidence-grade — the old comment claiming
+    # evidence-grade here was exactly the over-reading this fixes.
     (tmp_path / "a").mkdir()
     runtime, state = _runtime(tmp_path / "a", UniverseClient())
     result = runtime.run_once()
@@ -660,6 +667,8 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
         # P1-D: a cycle whose trace replays clean is both complete
         # and reproducible — the two claims are reported separately.
         "reproducible": True, "reproducibility_status": "REPRODUCIBLE",
+        # PR #34 round 2: feed status travels with reproducibility.
+        "feed_status": "FEED_COMPLETE_UNBOUND", "evidence_grade": False,
     }
 
     # Store failure: run_once raises, so there is no result to misread;
@@ -689,6 +698,7 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
         "trace_corrupt": False, "event_recorded": True,
         "evidence_valid": False, "complete": False,
         "reproducible": False, "reproducibility_status": "trace_missing",
+        "feed_status": "FEED_COMPLETE_UNBOUND", "evidence_grade": False,
     }
 
     # Trace without its event: incomplete, not a success.
@@ -1458,7 +1468,13 @@ def test_feed_completeness_record_is_checked_directly(tmp_path):
     assert record["ticker_count"] == 156
     assert len(record["instrument_ids"]) == 156
     assert len(record["ticker_ids"]) == 156
-    assert record["fetched_at_ms"] == trace.now_ms
+    assert record["cycle_started_at_ms"] == trace.now_ms
+    assert record["instruments_received_at_ms"] == trace.now_ms
+    assert record["tickers_received_at_ms"] == trace.now_ms
+    assert record["duplicate_instrument_rows"] == 0
+    assert record["duplicate_ticker_rows"] == 0
+    assert record["unparseable_instrument_rows"] == 0
+    assert record["unparseable_ticker_rows"] == 0
 
 
 def test_feed_completeness_tampering_is_caught(tmp_path):
@@ -1470,7 +1486,9 @@ def test_feed_completeness_tampering_is_caught(tmp_path):
     tampered = DecisionTrace.from_dict(trace.to_dict())
     tampered.feed_completeness = build_feed_completeness(
         trace.raw_instruments[:-1], trace.raw_tickers,
-        fetched_at_ms=trace.now_ms)
+        cycle_started_at_ms=trace.now_ms,
+        instruments_received_at_ms=trace.now_ms,
+        tickers_received_at_ms=trace.now_ms)
     verdict = verify_trace_integrity(tampered)
     assert verdict["status"] == "NOT_REPRODUCIBLE"
     assert "feed_completeness_mismatch" in _verdict_kinds(verdict)
@@ -1534,7 +1552,9 @@ def test_expected_feed_binding(tmp_path):
     partial = _partial_trace(trace, keep=29)
     other_feed = build_feed_completeness(
         partial.raw_instruments, partial.raw_tickers,
-        fetched_at_ms=trace.now_ms)
+        cycle_started_at_ms=trace.now_ms,
+        instruments_received_at_ms=trace.now_ms,
+        tickers_received_at_ms=trace.now_ms)
     verdict = verify_trace_integrity(trace, expected_feed=other_feed)
     assert verdict["status"] == "NOT_REPRODUCIBLE"
     assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
@@ -1660,3 +1680,463 @@ def test_feed_completeness_survives_db_round_trip(tmp_path):
     assert stored["feed_completeness"]["ticker_count"] == 156
     assert stored["feed_completeness"]["source"] == "okx"
     assert verify_trace_integrity(stored)["status"] == "REPRODUCIBLE"
+
+
+# ---------------------------------------------------------------------------
+# PR #34 audit round 2 (M01-34-01/02/04/05/06, F-09, F-01, F-05):
+# duplicate ids, provenance-bound expected-feed identity, the explicit
+# instrument/ticker relation contract, unparseable-row status,
+# per-response receipt times, builder input validation, and the
+# documented limits of feed_sha256 / self-supplied expected feeds.
+# ---------------------------------------------------------------------------
+
+def _rehashed(record):
+    """Copy of a feed record with feed_sha256 rebuilt for its fields.
+
+    Lets a test mutate a field (source, endpoint, timing, count) and
+    still present a record whose self-checksum is valid — so the
+    verifier's answer tests the FIELD, not the hash.
+    """
+    copy = dict(record)
+    copy["feed_sha256"] = _snapshot_hash(
+        {k: v for k, v in copy.items() if k != "feed_sha256"})
+    return copy
+
+
+def _feed_kwargs(now_ms):
+    return {"cycle_started_at_ms": now_ms,
+            "instruments_received_at_ms": now_ms,
+            "tickers_received_at_ms": now_ms}
+
+
+def test_duplicate_instrument_ids_are_detected_and_rejected(tmp_path):
+    # M01-34-01: the old set() erased duplicates before validation,
+    # so a record built from 156 rows with one id twice looked like
+    # 155 unique ids and passed. The record must now name the
+    # duplicate — and the verifier must reject it outright.
+    trace, _, _ = _fresh_trace(tmp_path)
+    dup_rows = list(trace.raw_instruments) + [trace.raw_instruments[0]]
+    assert len(dup_rows) == 157
+    record = build_feed_completeness(
+        dup_rows, trace.raw_tickers, **_feed_kwargs(trace.now_ms))
+    assert record["instrument_count"] == 157
+    assert record["duplicate_instrument_ids"] == ["BTC-USDT"]
+    assert record["duplicate_instrument_rows"] == 1
+    assert record["duplicate_ticker_rows"] == 0
+
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.raw_instruments = dup_rows
+    tampered.feed_completeness = record
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["evidence_grade"] is False
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+
+def test_duplicate_ticker_ids_are_detected_and_rejected(tmp_path):
+    # M01-34-01, ticker side: one ticker row twice (157 rows, 156
+    # unique) is a conflict the pipeline already fails per symbol
+    # (ticker_unique gate) — and the feed record must not hide it.
+    trace, _, _ = _fresh_trace(tmp_path)
+    dup_rows = list(trace.raw_tickers) + [trace.raw_tickers[0]]
+    record = build_feed_completeness(
+        trace.raw_instruments, dup_rows, **_feed_kwargs(trace.now_ms))
+    assert record["ticker_count"] == 157
+    assert record["duplicate_ticker_ids"] == ["BTC-USDT"]
+    assert record["duplicate_ticker_rows"] == 1
+
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.raw_tickers = dup_rows
+    tampered.feed_completeness = record
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+
+def test_feed_record_count_must_account_for_every_row(tmp_path):
+    # M01-34-01: unique ids + unparseable rows + duplicate rows must
+    # equal the row count exactly. A record whose count is off by one
+    # — even with a valid self-checksum — does not describe the feed
+    # it claims, so it is malformed.
+    trace, _, _ = _fresh_trace(tmp_path)
+    record = _rehashed(dict(trace.feed_completeness,
+                            instrument_count=155))
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = record
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+    record = _rehashed(dict(trace.feed_completeness,
+                            instrument_count=157))
+    tampered.feed_completeness = record
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+
+def test_expected_feed_identity_binds_provenance(tmp_path):
+    # M01-34-02: the expected-feed identity now covers source,
+    # endpoints, and receipt times. An expected feed that differs in
+    # any of them cannot bind the trace: a different source/endpoint
+    # fails well-formedness (it cannot vouch at all), a well-formed
+    # feed from a different moment is an identity mismatch.
+    trace, _, _ = _fresh_trace(tmp_path)
+    base_kwargs = {"expected_source_sha": SOURCE_SHA,
+                   "expected_config": dict(trace.config)}
+
+    # (a) An expected feed naming a different source or endpoint
+    # cannot vouch at all: it fails well-formedness first, so the
+    # verdict is MISMATCH via feed_expected_unparseable — the
+    # verifier only vouches for the OKX adapter in use.
+    for field, value in (
+            ("source", "other-exchange"),
+            ("instruments_endpoint", "/api/v5/public/instruments-other"),
+            ("tickers_endpoint", "/api/v5/market/tickers-other")):
+        expected = _rehashed(dict(trace.feed_completeness,
+                                  **{field: value}))
+        verdict = verify_trace_integrity(trace, expected_feed=expected,
+                                         **base_kwargs)
+        assert verdict["status"] == "NOT_REPRODUCIBLE", field
+        assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH", field
+        assert "feed_expected_unparseable" in _verdict_kinds(verdict), field
+        assert verdict["evidence_grade"] is False
+
+    # (b) An expected feed that is well-formed but captured at a
+    # different moment is an identity mismatch: the trace cannot be
+    # bound to a feed from another time. Each mutation is re-hashed,
+    # so the rejection tests the field, not the checksum.
+    for field, value in (
+            ("cycle_started_at_ms", trace.now_ms - 5000),
+            ("instruments_received_at_ms", trace.now_ms + 5000),
+            ("tickers_received_at_ms", trace.now_ms + 5000)):
+        expected = _rehashed(dict(trace.feed_completeness,
+                                  **{field: value}))
+        verdict = verify_trace_integrity(trace, expected_feed=expected,
+                                         **base_kwargs)
+        assert verdict["status"] == "NOT_REPRODUCIBLE", field
+        assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH", field
+        assert "feed_identity_mismatch" in _verdict_kinds(verdict), field
+        assert verdict["evidence_grade"] is False
+
+    # A TRACE record naming a disallowed source is malformed, not
+    # silently accepted — the verifier only vouches for the OKX
+    # adapter actually in use.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = _rehashed(
+        dict(trace.feed_completeness, source="binance"))
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+
+class _MissingTickerClient(UniverseClient):
+    """One filler instrument (F000-USDT) with no ticker row."""
+
+    def __init__(self):
+        super().__init__()
+        self.tickers = [t for t in self.tickers
+                        if t["instId"] != "F000-USDT"]
+
+
+def test_instrument_without_ticker_is_classified_not_rejected(tmp_path):
+    # M01-34-04: a valid instrument with no ticker is LEGITIMATE per
+    # the adapter contract — the pipeline records the per-symbol
+    # ticker_unique gate as failed and the symbol is traced but never
+    # a candidate. The feed is complete; the symbol is visibly
+    # rejected per symbol, not silently dropped, and the feed check
+    # must not reject the trace for it.
+    trace, _, _ = _fresh_trace(tmp_path, client=_MissingTickerClient())
+    assert check_feed_completeness(trace) == []
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(trace.config),
+        expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
+    assert verdict["evidence_grade"] is True
+    assert verdict["feed_relations"]["instruments_without_ticker"] == ["F000-USDT"]
+    symbol = trace.symbol("F000-USDT")
+    assert symbol is not None
+    assert symbol.gate("ticker_unique") is not None
+    assert symbol.gate("ticker_unique").passed is False
+    assert symbol.decision == "blocked"
+
+
+class _OrphanTickerClient(UniverseClient):
+    """One ticker row (ORPHAN-USDT) with no instrument row."""
+
+    def __init__(self):
+        super().__init__()
+        self.tickers = self.tickers + [
+            _ticker("ORPHAN-USDT", volume=1_000_000)]
+
+
+def test_ticker_without_instrument_is_classified_not_rejected(tmp_path):
+    # M01-34-04: a ticker without an instrument is LEGITIMATE — the
+    # pipeline only consults tickers for instruments in the feed, so
+    # an orphan ticker is ignored (the tickers endpoint can return
+    # instruments absent from the instruments response). It is
+    # reported by the relation classification, not rejected, and no
+    # SymbolTrace is invented for it.
+    trace, _, _ = _fresh_trace(tmp_path, client=_OrphanTickerClient())
+    assert check_feed_completeness(trace) == []
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(trace.config),
+        expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
+    assert verdict["evidence_grade"] is True
+    assert verdict["feed_relations"]["tickers_without_instrument"] == ["ORPHAN-USDT"]
+    assert trace.symbol("ORPHAN-USDT") is None
+
+
+def test_malformed_ids_are_classified_per_symbol_not_as_feed_failure(tmp_path):
+    # M01-34-04: an id that is a non-empty string but does not match
+    # <BASE>-USDT is a per-symbol rejection (symbol_format gate),
+    # not a feed failure. The feed still declares it honestly.
+    client = UniverseClient()
+    client.instruments = client.instruments + [{
+        "instId": "BTCUSDT", "instType": "SPOT", "baseCcy": "BTCUSDT",
+        "quoteCcy": "USDT", "tickSz": "0.1", "lotSz": "0.001",
+        "minSz": "0.001", "state": "live",
+        "listTime": "1600000000000"}]
+    client.tickers = client.tickers + [
+        _ticker("BTCUSDT", volume=5_000_000)]
+    trace, _, _ = _fresh_trace(tmp_path, client=client)
+    assert check_feed_completeness(trace) == []
+    assert classify_feed_relations(
+        trace.raw_instruments, trace.raw_tickers)["malformed_ids"] == ["BTCUSDT"]
+    symbol = trace.symbol("BTCUSDT")
+    assert symbol is not None
+    assert symbol.gate("symbol_format") is not None
+    assert symbol.gate("symbol_format").passed is False
+    assert symbol.decision == "blocked"
+
+
+def test_feed_relations_classify_duplicates_and_unparseable(tmp_path):
+    # M01-34-04: the classifier itself, on raw rows — duplicate ids
+    # are conflicts, rows without a usable id are unparseable.
+    trace, _, _ = _fresh_trace(tmp_path)
+    rows = list(trace.raw_instruments) + [trace.raw_instruments[0]]
+    rows = rows + [{"instType": "SPOT"}]
+    tickers = list(trace.raw_tickers) + [trace.raw_tickers[1]]
+    relations = classify_feed_relations(rows, tickers)
+    assert relations["duplicate_instrument_ids"] == ["BTC-USDT"]
+    assert relations["duplicate_ticker_ids"] == ["ETH-USDT"]
+    assert relations["unparseable_instrument_rows"] == 1
+    assert relations["unparseable_ticker_rows"] == 0
+    assert relations["instruments_without_ticker"] == []
+    assert relations["tickers_without_instrument"] == []
+
+
+class _UnparseableClient(UniverseClient):
+    """One instrument row and one ticker row with no usable instId."""
+
+    def __init__(self):
+        super().__init__()
+        self.instruments = self.instruments + [
+            {"instType": "SPOT", "state": "live"}]
+        self.tickers = self.tickers + [
+            {"bidPx": "99", "askPx": "99.1", "volCcy24h": "1000",
+             "bidSz": "100", "askSz": "100", "ts": str(NOW_MS - 1000)}]
+
+
+def test_feed_with_unparseable_rows_is_never_evidence_grade(tmp_path):
+    # M01-34-05: a feed with rows the runtime could not identify gets
+    # its own status, FEED_COMPLETE_UNPARSEABLE, and is never
+    # evidence-grade — even with SHA + config bound and an expected
+    # feed that matches. The record declares the anomaly honestly,
+    # so the feed check itself passes; the anomaly is a feed claim,
+    # not a decision mismatch, so the stored decisions still
+    # reproduce. The same status applies with no expected feed at
+    # all (it beats UNBOUND: the anomaly is known from the record).
+    trace, state, result = _fresh_trace(
+        tmp_path, client=_UnparseableClient())
+    record = trace.feed_completeness
+    assert record["unparseable_instrument_rows"] == 1
+    assert record["unparseable_ticker_rows"] == 1
+    assert check_feed_completeness(trace) == []
+
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(trace.config),
+        expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert verdict["evidence_grade"] is False
+    assert verdict["feed_relations"]["unparseable_instrument_rows"] == 1
+    assert verdict["feed_relations"]["unparseable_ticker_rows"] == 1
+
+    verdict = verify_trace_integrity(trace)
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert verdict["evidence_grade"] is False
+
+    cycle_id = result["decision_trace"]["cycle_id"]
+    status = cycle_completion_status(state, cycle_id)
+    assert status["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert status["evidence_grade"] is False
+
+
+def test_build_feed_completeness_rejects_uncomputable_input(tmp_path):
+    # F-09: the builder is fail-closed. A feed that is not a list, a
+    # row that is not a dict, a disallowed source/endpoint, or a
+    # timing value that is not a positive int raises instead of
+    # building a record from a structure that cannot be counted.
+    trace, _, _ = _fresh_trace(tmp_path)
+    good = _feed_kwargs(trace.now_ms)
+    with pytest.raises(ValueError):
+        build_feed_completeness("not-a-list", trace.raw_tickers, **good)
+    with pytest.raises(ValueError):
+        build_feed_completeness(trace.raw_instruments, None, **good)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments + ["not-a-dict"], trace.raw_tickers,
+            **good)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            source="binance", **good)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            instruments_endpoint="/other", **good)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            cycle_started_at_ms=True,
+            instruments_received_at_ms=trace.now_ms,
+            tickers_received_at_ms=trace.now_ms)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            cycle_started_at_ms="1796531507000",
+            instruments_received_at_ms=trace.now_ms,
+            tickers_received_at_ms=trace.now_ms)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            cycle_started_at_ms=0,
+            instruments_received_at_ms=trace.now_ms,
+            tickers_received_at_ms=trace.now_ms)
+
+
+def test_feed_receipt_times_are_validated(tmp_path):
+    # M01-34-06: each receipt must be at or after cycle start, and
+    # both receipts within MAX_FEED_RECEIPT_SPREAD_MS of cycle start
+    # and of each other — otherwise the two responses are not one
+    # coherent snapshot and no record is built.
+    trace, _, _ = _fresh_trace(tmp_path)
+    now = trace.now_ms
+    spread = MAX_FEED_RECEIPT_SPREAD_MS
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            cycle_started_at_ms=now,
+            instruments_received_at_ms=now - 1,
+            tickers_received_at_ms=now)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            cycle_started_at_ms=now,
+            instruments_received_at_ms=now,
+            tickers_received_at_ms=now + spread + 1)
+    with pytest.raises(ValueError):
+        build_feed_completeness(
+            trace.raw_instruments, trace.raw_tickers,
+            cycle_started_at_ms=now,
+            instruments_received_at_ms=now + spread + 1,
+            tickers_received_at_ms=now)
+    # Exactly at the bound is allowed: the tolerance is inclusive.
+    record = build_feed_completeness(
+        trace.raw_instruments, trace.raw_tickers,
+        cycle_started_at_ms=now,
+        instruments_received_at_ms=now,
+        tickers_received_at_ms=now + spread)
+    assert record["tickers_received_at_ms"] == now + spread
+
+
+def test_runtime_stamps_each_response_receipt(tmp_path):
+    # M01-34-06, runtime side: with a clock that advances 1 s per
+    # call, the record stamps cycle start, instruments receipt, and
+    # tickers receipt separately (run_once calls the clock exactly
+    # three times: start, instruments, tickers).
+    from datetime import timedelta
+
+    calls = {"n": 0}
+
+    def advancing_clock():
+        value = NOW + timedelta(seconds=calls["n"])
+        calls["n"] += 1
+        return value
+
+    state = StateStore(str(tmp_path / "trace.sqlite3"))
+    policy = RuntimePolicy(bar="1H", candle_limit=100,
+                           max_symbols_to_analyze=30,
+                           min_quote_volume=1_000_000, max_spread_pct=.25,
+                           min_volatility_pct=.2, max_volatility_pct=5,
+                           min_listing_age_days=30, min_data_points=51,
+                           fast_ema=3, slow_ema=5)
+    runtime = ReadOnlyRuntime(UniverseClient(), state, policy=policy,
+                              clock=advancing_clock,
+                              source_sha="a26a70b700bce56860546fd56f796076023c4611")
+    result = runtime.run_once()
+    trace = _stored_trace(state, result)
+    record = trace.feed_completeness
+    assert record["cycle_started_at_ms"] == NOW_MS
+    assert record["instruments_received_at_ms"] == NOW_MS + 1000
+    assert record["tickers_received_at_ms"] == NOW_MS + 2000
+    assert calls["n"] == 3
+
+
+def test_feed_sha256_is_self_consistency_only_not_origin_authentication(tmp_path):
+    # F-01 (residual, documented as a test): feed_sha256 is a
+    # checksum of the record's own fields. A record built from
+    # ENTIRELY FABRICATED rows — invented ids, never returned by OKX
+    # — is well-formed and its hash verifies. That is by design: the
+    # hash proves the record was not partially edited after it was
+    # written, and authenticates NOTHING about where the data came
+    # from. Origin is only established by Layer 2 (an independently
+    # captured expected feed), never by this hash.
+    from nebula.decision_trace import _feed_record_well_formed
+
+    fabricated_instruments = [
+        {"instId": "FAKE1-USDT", "instType": "SPOT", "state": "live",
+         "quoteCcy": "USDT", "listTime": "1600000000000"},
+        {"instId": "FAKE2-USDT", "instType": "SPOT", "state": "live",
+         "quoteCcy": "USDT", "listTime": "1600000000000"}]
+    fabricated_tickers = [
+        _ticker("FAKE1-USDT", volume=10_000_000),
+        _ticker("FAKE2-USDT", volume=9_000_000)]
+    record = build_feed_completeness(
+        fabricated_instruments, fabricated_tickers,
+        **_feed_kwargs(NOW_MS))
+    assert _feed_record_well_formed(record) is None
+    # ...while a partial edit of the same record is caught, because
+    # the hash binds the record's own fields.
+    edited = dict(record, instrument_count=1)
+    assert _feed_record_well_formed(edited) is not None
+
+
+def test_self_supplied_expected_feed_proves_comparison_only_not_independence(tmp_path):
+    # F-05 / M01-34-03 (trust boundary, stated as a test): passing
+    # the trace's OWN feed record back as the expected feed proves
+    # ONLY that the comparison logic works — identity matches, so
+    # the feed binds and the trace reads evidence-grade HERE. It
+    # must NEVER be cited as proof the feed was independently
+    # captured: independence is a PROCEDURAL property (a feed record
+    # captured separately at cycle time and stored apart from the
+    # trace), not something verify_trace_integrity can establish
+    # from the trace alone. Every other test in this file that uses
+    # expected_feed=dict(trace.feed_completeness) uses the same
+    # pattern for the same limited purpose — testing the comparison,
+    # never vouching for independence.
+    trace, _, _ = _fresh_trace(tmp_path)
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(trace.config),
+        expected_feed=dict(trace.feed_completeness))
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
+    assert verdict["evidence_grade"] is True

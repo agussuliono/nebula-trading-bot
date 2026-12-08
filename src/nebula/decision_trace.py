@@ -384,53 +384,185 @@ def check_snapshot_manifest(trace: "DecisionTrace") -> list[dict]:
 # always comes from the feed record stored in the trace itself (or
 # from the caller-supplied expected feed). A 100- or 200-instrument
 # cycle verifies by the same code path as a 156-instrument one.
+#
+# PR #34 audit round 2 (M01-34-01/02/04/05/06, F-09, F-01, F-05):
+# the record now also (a) detects duplicate instrument/ticker ids —
+# a record declaring duplicates is rejected outright, because the
+# old set() silently erased them before validation; (b) binds the
+# full provenance (source, both endpoints, per-response receipt
+# times) into the expected-feed identity, and only allows the values
+# of the OKX adapter actually in use; (c) classifies the
+# instrument/ticker relation explicitly (see
+# ``classify_feed_relations``) instead of assuming every ticker has
+# an instrument; (d) gives a feed with unparseable rows its own
+# status, FEED_COMPLETE_UNPARSEABLE, which is never evidence-grade;
+# (e) records when each response was actually received
+# (``cycle_started_at_ms`` / ``instruments_received_at_ms`` /
+# ``tickers_received_at_ms``) instead of one ``fetched_at_ms`` taken
+# from the cycle clock. The receipt spread is bounded by
+# MAX_FEED_RECEIPT_SPREAD_MS: each public read is at most 3 attempts
+# x 10 s timeout + <=0.75 s backoff (~31 s), so 60 s covers the
+# worst-case transport while still requiring the two responses to be
+# one coherent snapshot.
+#
+# ``feed_sha256`` is a checksum of the record's own fields only. It
+# proves the record was not partially edited after it was written;
+# it authenticates NOTHING about where the data came from. A
+# self-consistent record built from fabricated rows verifies its own
+# hash — that is by design, and it is why evidence grade additionally
+# requires an independently captured expected feed (Layer 2). No
+# claim anywhere in this module presents ``feed_sha256`` as proof of
+# origin.
 # ---------------------------------------------------------------------------
 
+# The only feed source and endpoints the OKX adapter in use may claim.
+# A record naming anything else is malformed: the verifier only knows
+# how to vouch for this adapter's responses.
+_ALLOWED_FEED_SOURCES = ("okx",)
+_ALLOWED_INSTRUMENTS_ENDPOINTS = ("/api/v5/public/instruments",)
+_ALLOWED_TICKERS_ENDPOINTS = ("/api/v5/market/tickers",)
+# Maximum gap (ms) between cycle start and each response receipt, and
+# between the two receipts. See the module docstring for the grounding.
+MAX_FEED_RECEIPT_SPREAD_MS = 60_000
+
 _FEED_IDENTITY_FIELDS = (
+    "source", "instruments_endpoint", "tickers_endpoint",
+    "cycle_started_at_ms", "instruments_received_at_ms",
+    "tickers_received_at_ms",
     "instrument_count", "ticker_count",
+    "unparseable_instrument_rows", "unparseable_ticker_rows",
     "instrument_ids", "ticker_ids",
     "instruments_sha256", "tickers_sha256",
 )
 
 
+def _valid_ms(value) -> bool:
+    """A usable millisecond timestamp: a real int, never a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value > 0
+
+
+def _id_list(value) -> list[str]:
+    """Sorted unique non-empty string ids from raw rows, or [] for bad input."""
+    if not isinstance(value, list):
+        return []
+    return sorted({r["instId"] for r in value
+                   if isinstance(r, dict)
+                   and isinstance(r.get("instId"), str) and r["instId"]})
+
+
+def _duplicate_ids(rows: list) -> tuple[list[str], int]:
+    """(sorted ids appearing more than once, extra rows beyond the first).
+
+    The id SET erases duplicates, so this must be computed from the
+    raw rows before any set() is taken (M01-34-01).
+    """
+    counts: dict[str, int] = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("instId"), str) \
+                and row["instId"]:
+            counts[row["instId"]] = counts.get(row["instId"], 0) + 1
+    dup_ids = sorted(i for i, c in counts.items() if c > 1)
+    dup_rows = sum(c - 1 for c in counts.values() if c > 1)
+    return dup_ids, dup_rows
+
+
 def build_feed_completeness(raw_instruments, raw_tickers, *,
-                            source="okx", fetched_at_ms,
+                            source="okx",
+                            cycle_started_at_ms,
+                            instruments_received_at_ms,
+                            tickers_received_at_ms,
                             instruments_endpoint="/api/v5/public/instruments",
                             tickers_endpoint="/api/v5/market/tickers") -> dict:
     """Feed-completeness record for one cycle, built at receive time.
 
     Pins what the runtime actually received from the exchange before
-    any filtering: the provenance (source, endpoints, fetch time),
-    the row counts, the FULL sorted identity of every instrument and
-    ticker row, and the canonical hashes of the raw rows. ``feed_sha256``
-    binds the record's own fields, so a partially edited record is
-    detectable without trusting any single field.
+    any filtering: the provenance (source, endpoints, per-response
+    receipt times), the row counts, the FULL sorted identity of every
+    instrument and ticker row, and the canonical hashes of the raw
+    rows. ``feed_sha256`` binds the record's own fields, so a
+    partially edited record is detectable without trusting any single
+    field — it is a self-consistency checksum only, NOT proof that
+    the data came from OKX (see the module docstring).
+
+    Fail-closed input validation (F-09): both feeds must be lists and
+    every row a dict — anything else raises ValueError instead of
+    building a record from a structure that cannot be counted
+    consistently. Rows that are dicts but carry no usable ``instId``
+    are not structural errors: they are counted as unparseable rows
+    (M01-34-05) and the record is built, so the verifier can give the
+    feed its FEED_COMPLETE_UNPARSEABLE status. Duplicate ids are
+    detected and recorded, never silently erased by a set(): a record
+    declaring duplicates is rejected by ``_feed_record_well_formed``.
+    Timing must be real ints (never bools), each receipt at or after
+    cycle start, and both receipts within
+    MAX_FEED_RECEIPT_SPREAD_MS of cycle start and of each other —
+    otherwise the two responses are not one coherent snapshot and no
+    record is built.
     """
-    instruments = [r for r in (raw_instruments or []) if isinstance(r, dict)]
-    tickers = [r for r in (raw_tickers or []) if isinstance(r, dict)]
-    inst_ids = sorted({r["instId"] for r in instruments
-                       if isinstance(r.get("instId"), str) and r["instId"]})
-    tick_ids = sorted({r["instId"] for r in tickers
-                       if isinstance(r.get("instId"), str) and r["instId"]})
+    if not isinstance(raw_instruments, list) \
+            or not isinstance(raw_tickers, list):
+        raise ValueError("instruments and tickers must be lists")
+    for rows, name in ((raw_instruments, "instrument"),
+                       (raw_tickers, "ticker")):
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(f"{name} rows must be dicts")
+    if source not in _ALLOWED_FEED_SOURCES:
+        raise ValueError(f"feed source {source!r} is not an allowed OKX adapter source")
+    if instruments_endpoint not in _ALLOWED_INSTRUMENTS_ENDPOINTS:
+        raise ValueError(f"instruments endpoint {instruments_endpoint!r} is not allowed")
+    if tickers_endpoint not in _ALLOWED_TICKERS_ENDPOINTS:
+        raise ValueError(f"tickers endpoint {tickers_endpoint!r} is not allowed")
+    for name, value in (
+            ("cycle_started_at_ms", cycle_started_at_ms),
+            ("instruments_received_at_ms", instruments_received_at_ms),
+            ("tickers_received_at_ms", tickers_received_at_ms)):
+        if not _valid_ms(value):
+            raise ValueError(f"{name} must be a positive integer (not a bool)")
+    if instruments_received_at_ms < cycle_started_at_ms:
+        raise ValueError("instruments_received_at_ms precedes cycle start")
+    if tickers_received_at_ms < cycle_started_at_ms:
+        raise ValueError("tickers_received_at_ms precedes cycle start")
+    if abs(instruments_received_at_ms - tickers_received_at_ms) \
+            > MAX_FEED_RECEIPT_SPREAD_MS:
+        raise ValueError("instrument and ticker receipts are too far apart "
+                         "to be one coherent snapshot")
+    if instruments_received_at_ms - cycle_started_at_ms \
+            > MAX_FEED_RECEIPT_SPREAD_MS:
+        raise ValueError("instruments receipt is too far after cycle start")
+    if tickers_received_at_ms - cycle_started_at_ms \
+            > MAX_FEED_RECEIPT_SPREAD_MS:
+        raise ValueError("tickers receipt is too far after cycle start")
+    inst_ids = _id_list(raw_instruments)
+    tick_ids = _id_list(raw_tickers)
+    dup_inst_ids, dup_inst_rows = _duplicate_ids(raw_instruments)
+    dup_tick_ids, dup_tick_rows = _duplicate_ids(raw_tickers)
     record = {
         "source": str(source),
         "instruments_endpoint": str(instruments_endpoint),
         "tickers_endpoint": str(tickers_endpoint),
-        "fetched_at_ms": int(fetched_at_ms),
-        "instrument_count": len(raw_instruments or []),
-        "ticker_count": len(raw_tickers or []),
+        "cycle_started_at_ms": int(cycle_started_at_ms),
+        "instruments_received_at_ms": int(instruments_received_at_ms),
+        "tickers_received_at_ms": int(tickers_received_at_ms),
+        "instrument_count": len(raw_instruments),
+        "ticker_count": len(raw_tickers),
         "instrument_ids": inst_ids,
         "ticker_ids": tick_ids,
+        "duplicate_instrument_ids": dup_inst_ids,
+        "duplicate_ticker_ids": dup_tick_ids,
+        "duplicate_instrument_rows": dup_inst_rows,
+        "duplicate_ticker_rows": dup_tick_rows,
         "unparseable_instrument_rows":
-            len(raw_instruments or []) - len(
-                [r for r in instruments
+            len(raw_instruments) - len(
+                [r for r in raw_instruments
                  if isinstance(r.get("instId"), str) and r["instId"]]),
         "unparseable_ticker_rows":
-            len(raw_tickers or []) - len(
-                [r for r in tickers
+            len(raw_tickers) - len(
+                [r for r in raw_tickers
                  if isinstance(r.get("instId"), str) and r["instId"]]),
-        "instruments_sha256": _snapshot_hash(raw_instruments or []),
-        "tickers_sha256": _snapshot_hash(raw_tickers or []),
+        "instruments_sha256": _snapshot_hash(raw_instruments),
+        "tickers_sha256": _snapshot_hash(raw_tickers),
     }
     record["feed_sha256"] = _snapshot_hash(record)
     return record
@@ -442,26 +574,50 @@ def _feed_identity(record: dict) -> dict:
 
 
 def _feed_record_well_formed(record) -> str | None:
-    """Return an error detail when a feed record is malformed, else None."""
+    """Return an error detail when a feed record is malformed, else None.
+
+    A record is malformed when its provenance names anything other
+    than the OKX adapter in use (M01-34-02), its receipt times are
+    missing, non-integer, or incoherent (M01-34-06), its counts do
+    not account exactly for its id sets (unique + unparseable +
+    duplicate rows must equal the row count, M01-34-01), it declares
+    any duplicate id (M01-34-01 — duplicates are rejected outright,
+    never silently erased by a set), or its self-checksum does not
+    match its own fields. Unparseable rows are NOT malformed: they
+    are declared honestly and handled by the FEED_COMPLETE_UNPARSEABLE
+    status in verify_trace_integrity (M01-34-05).
+    """
     if not isinstance(record, dict) or not record:
         return "feed-completeness record is missing or not an object"
-    if not isinstance(record.get("source"), str) or not record["source"]:
-        return "feed-completeness record has no source"
-    if not isinstance(record.get("instruments_endpoint"), str) \
-            or not record["instruments_endpoint"]:
-        return "feed-completeness record has no instruments endpoint"
-    if not isinstance(record.get("tickers_endpoint"), str) \
-            or not record["tickers_endpoint"]:
-        return "feed-completeness record has no tickers endpoint"
-    fetched = record.get("fetched_at_ms")
-    if isinstance(fetched, bool) or not isinstance(fetched, int) or fetched <= 0:
-        return "feed-completeness record has no valid fetched_at_ms"
+    if record.get("source") not in _ALLOWED_FEED_SOURCES:
+        return "feed-completeness record source is not an allowed OKX adapter source"
+    if record.get("instruments_endpoint") not in _ALLOWED_INSTRUMENTS_ENDPOINTS:
+        return "feed-completeness record instruments endpoint is not allowed"
+    if record.get("tickers_endpoint") not in _ALLOWED_TICKERS_ENDPOINTS:
+        return "feed-completeness record tickers endpoint is not allowed"
+    for key in ("cycle_started_at_ms", "instruments_received_at_ms",
+                "tickers_received_at_ms"):
+        if not _valid_ms(record.get(key)):
+            return f"feed-completeness record has no valid {key}"
+    started = record["cycle_started_at_ms"]
+    inst_recv = record["instruments_received_at_ms"]
+    tick_recv = record["tickers_received_at_ms"]
+    if inst_recv < started or tick_recv < started:
+        return "feed-completeness receipt precedes cycle start"
+    if abs(inst_recv - tick_recv) > MAX_FEED_RECEIPT_SPREAD_MS:
+        return "feed-completeness instrument/ticker receipts are too far apart"
+    if inst_recv - started > MAX_FEED_RECEIPT_SPREAD_MS:
+        return "feed-completeness instruments receipt is too far after cycle start"
+    if tick_recv - started > MAX_FEED_RECEIPT_SPREAD_MS:
+        return "feed-completeness tickers receipt is too far after cycle start"
     for key in ("instrument_count", "ticker_count",
-                "unparseable_instrument_rows", "unparseable_ticker_rows"):
+                "unparseable_instrument_rows", "unparseable_ticker_rows",
+                "duplicate_instrument_rows", "duplicate_ticker_rows"):
         value = record.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return f"feed-completeness record field {key!r} is not a non-negative integer"
-    for key in ("instrument_ids", "ticker_ids"):
+    for key in ("instrument_ids", "ticker_ids",
+                "duplicate_instrument_ids", "duplicate_ticker_ids"):
         value = record.get(key)
         if not isinstance(value, list) \
                 or any(not isinstance(i, str) or not i for i in value) \
@@ -472,15 +628,100 @@ def _feed_record_well_formed(record) -> str | None:
         value = record.get(key)
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value or ""):
             return f"feed-completeness record field {key!r} is not a 64-hex SHA-256"
-    if record["instrument_count"] < len(record["instrument_ids"]):
-        return "feed-completeness instrument_count is smaller than the declared id set"
-    if record["ticker_count"] < len(record["ticker_ids"]):
-        return "feed-completeness ticker_count is smaller than the declared id set"
+    # Exact accounting (M01-34-01): every row is either a unique id, an
+    # unparseable row, or a duplicate row — a count that does not add
+    # up means the record does not describe the feed it claims.
+    if record["instrument_count"] != (
+            len(record["instrument_ids"])
+            + record["unparseable_instrument_rows"]
+            + record["duplicate_instrument_rows"]):
+        return ("feed-completeness instrument_count does not equal "
+                "unique ids + unparseable rows + duplicate rows")
+    if record["ticker_count"] != (
+            len(record["ticker_ids"])
+            + record["unparseable_ticker_rows"]
+            + record["duplicate_ticker_rows"]):
+        return ("feed-completeness ticker_count does not equal "
+                "unique ids + unparseable rows + duplicate rows")
+    if (record["duplicate_instrument_rows"] == 0) != (
+            len(record["duplicate_instrument_ids"]) == 0):
+        return "feed-completeness duplicate instrument rows/ids disagree"
+    if (record["duplicate_ticker_rows"] == 0) != (
+            len(record["duplicate_ticker_ids"]) == 0):
+        return "feed-completeness duplicate ticker rows/ids disagree"
+    if record["duplicate_instrument_rows"] > 0 \
+            or record["duplicate_ticker_rows"] > 0:
+        return "feed-completeness record declares duplicate instrument or ticker ids"
     expected_hash = _snapshot_hash(
         {k: v for k, v in record.items() if k != "feed_sha256"})
     if record["feed_sha256"] != expected_hash:
         return "feed-completeness feed_sha256 does not match the record's own fields"
     return None
+
+
+def classify_feed_relations(raw_instruments, raw_tickers) -> dict:
+    """Classify how the instrument and ticker rows relate to each other.
+
+    The contract follows the adapter the runtime actually uses
+    (``scanner.build_candidates`` over the OKX
+    ``/api/v5/public/instruments`` + ``/api/v5/market/tickers``
+    responses, both ``instType=SPOT``) — it does NOT assume every
+    ticker has an instrument or vice versa:
+
+    - ``instruments_without_ticker`` — valid instruments with no
+      ticker row. LEGITIMATE: the pipeline records the per-symbol
+      ``ticker_unique`` gate as failed ("no ticker for instrument")
+      and the symbol is traced but never a candidate. A feed with
+      such instruments is complete; the symbols are not silently
+      dropped, they are visibly rejected per symbol.
+    - ``tickers_without_instrument`` — ticker rows whose id has no
+      instrument row. LEGITIMATE: the pipeline only consults tickers
+      for instruments in the feed, so an orphan ticker is ignored.
+      The tickers endpoint can return instruments absent from the
+      instruments response (for example instruments in a different
+      state), so an orphan ticker is not evidence of a missing
+      instrument. It is reported, not rejected.
+    - ``malformed_ids`` — non-empty string ids that do not match the
+      ``<BASE>-USDT`` symbol format. The pipeline rejects those per
+      symbol (``symbol_format`` gate); the feed itself is still
+      complete. Rows with a missing, empty, or non-string id are not
+      ids at all — they are counted under ``unparseable_*_rows``.
+    - ``duplicate_instrument_ids`` / ``duplicate_ticker_ids`` —
+      ids appearing more than once. A CONFLICT: the pipeline fails
+      those symbols per symbol (``instrument_unique`` /
+      ``ticker_unique`` gates), and a feed record declaring
+      duplicates is rejected outright by ``_feed_record_well_formed``.
+
+    Returns a dict of sorted id lists and row counts. Raises
+    ValueError when either feed is not a list — the relation cannot
+    be computed consistently from a non-list (fail-closed, F-09).
+    """
+    from .scanner import SYMBOL_RE
+
+    if not isinstance(raw_instruments, list) \
+            or not isinstance(raw_tickers, list):
+        raise ValueError("instruments and tickers must be lists")
+    inst_ids = _id_list(raw_instruments)
+    tick_ids = _id_list(raw_tickers)
+    inst_set, tick_set = set(inst_ids), set(tick_ids)
+    dup_inst_ids, _ = _duplicate_ids(raw_instruments)
+    dup_tick_ids, _ = _duplicate_ids(raw_tickers)
+    return {
+        "instruments_without_ticker": sorted(inst_set - tick_set),
+        "tickers_without_instrument": sorted(tick_set - inst_set),
+        "malformed_ids": sorted(
+            {i for i in inst_set | tick_set if not SYMBOL_RE.fullmatch(i)}),
+        "duplicate_instrument_ids": dup_inst_ids,
+        "duplicate_ticker_ids": dup_tick_ids,
+        "unparseable_instrument_rows": sum(
+            1 for r in raw_instruments
+            if not isinstance(r, dict)
+            or not isinstance(r.get("instId"), str) or not r["instId"]),
+        "unparseable_ticker_rows": sum(
+            1 for r in raw_tickers
+            if not isinstance(r, dict)
+            or not isinstance(r.get("instId"), str) or not r["instId"]),
+    }
 
 
 def check_feed_completeness(trace: "DecisionTrace") -> list[dict]:
@@ -1839,25 +2080,42 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
       cannot be detected.
     - ``feed_status`` — ``FEED_COMPLETE_BOUND`` only when an expected
       feed was supplied and the trace's feed-completeness record
-      matches it on every identity field (counts, full id sets,
-      row hashes); ``FEED_COMPLETE_UNBOUND`` when no expected feed
-      was supplied; ``FEED_COMPLETE_MISMATCH`` when the expected feed
-      was supplied and the trace does not match it. A trace that is
-      internally consistent but was reconstructed from a partial
-      feed is UNBOUND: its decisions may reproduce from its own
-      snapshot, but its universe is not proven to be the complete
-      OKX response.
+      matches it on every identity field (provenance, receipt times,
+      counts, unparseable counts, full id sets, row hashes);
+      ``FEED_COMPLETE_UNBOUND`` when no expected feed was supplied;
+      ``FEED_COMPLETE_MISMATCH`` when the expected feed was supplied
+      and the trace does not match it; ``FEED_COMPLETE_UNPARSEABLE``
+      when the trace's own record honestly declares unparseable rows
+      (M01-34-05) — a feed with rows the runtime could not identify
+      cannot be proven complete, so it is never evidence-grade until
+      the anomaly is resolved, even when everything else reproduces.
+      Precedence: MISMATCH beats UNPARSEABLE beats BOUND/UNBOUND.
+      A trace that is internally consistent but was reconstructed
+      from a partial feed is UNBOUND: its decisions may reproduce
+      from its own snapshot, but its universe is not proven to be
+      the complete OKX response.
+    - ``feed_relations`` — the instrument/ticker relation
+      classification for the stored rows (see
+      ``classify_feed_relations``): informational, never a pass/fail
+      on its own. Instruments without tickers and tickers without
+      instruments are legitimate per the adapter contract and are
+      reported here, not rejected.
     - ``evidence_grade`` is True only when all four hold at once:
       decisions reproduce, the configuration is complete, the
       provenance is bound, and the feed is bound.
 
     Returns {"status", "decision_status", "config_status",
     "config_mismatches", "provenance", "feed_status",
-    "evidence_grade", "mismatches", "checked"}. Any check that cannot
-    run — a missing raw snapshot, a missing feed-completeness record,
-    missing candles for an analysed symbol, an unparseable
-    configuration — makes the decision NOT_REPRODUCIBLE with the
-    cause named, never a silent PASS.
+    "feed_relations", "evidence_grade", "mismatches", "checked"}.
+    Any check that cannot run — a missing raw snapshot, a missing
+    feed-completeness record, missing candles for an analysed symbol,
+    an unparseable configuration — makes the decision
+    NOT_REPRODUCIBLE with the cause named, never a silent PASS.
+    NEVER read ``status`` == "REPRODUCIBLE" on its own as a pass:
+    it says the stored decisions follow from the stored snapshot,
+    and says nothing about whether the snapshot is the complete
+    feed — always read ``feed_status`` (and ``evidence_grade``)
+    alongside it.
     """
     from .allowlist import ALLOWLIST_VERSION
 
@@ -1960,8 +2218,28 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
     # only an independently captured expected feed proves that claim
     # is the complete OKX response. Without one the feed is UNBOUND,
     # never bound, and the trace is never evidence-grade.
+    #
+    # PR #34 round 2 (M01-34-02/05): the identity comparison now
+    # covers the full provenance (source, both endpoints, receipt
+    # times) as well as counts and unparseable counts. Precedence:
+    # a supplied expected feed that is unparseable or differs is a
+    # MISMATCH; otherwise a record that honestly declares unparseable
+    # rows is UNPARSEABLE — never evidence-grade until the anomaly is
+    # resolved — and only then is the feed BOUND or UNBOUND.
+    # UNPARSEABLE is a feed claim, not a decision claim: the stored
+    # decisions can still reproduce from the stored snapshot, so it
+    # does not add a decision mismatch (that split is a deliberate
+    # design decision, flagged for the auditor in the brief).
+    record_unparseable = 0
+    if isinstance(trace.feed_completeness, dict):
+        for key in ("unparseable_instrument_rows",
+                    "unparseable_ticker_rows"):
+            value = trace.feed_completeness.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                record_unparseable += value
     if expected_feed is None:
-        feed_status = "FEED_COMPLETE_UNBOUND"
+        feed_status = ("FEED_COMPLETE_UNPARSEABLE" if record_unparseable
+                       else "FEED_COMPLETE_UNBOUND")
     else:
         if not isinstance(expected_feed, dict) or not expected_feed \
                 or _feed_record_well_formed(expected_feed) is not None:
@@ -1984,8 +2262,31 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
                               for k in differing},
                     detail="trace feed differs from the independently "
                            f"captured complete feed on: {', '.join(differing)}")
+            elif record_unparseable:
+                feed_status = "FEED_COMPLETE_UNPARSEABLE"
             else:
                 feed_status = "FEED_COMPLETE_BOUND"
+
+    # PR #34 round 2 (M01-34-04): classify the instrument/ticker
+    # relation of the stored rows. Informational only — legitimate
+    # classes (instrument without ticker, ticker without instrument)
+    # are reported, never rejected. A relation that cannot be
+    # computed from the stored rows is a mismatch, never a pass.
+    try:
+        feed_relations = classify_feed_relations(
+            trace.raw_instruments, trace.raw_tickers)
+    except ValueError as exc:
+        feed_relations = {
+            "instruments_without_ticker": [],
+            "tickers_without_instrument": [],
+            "malformed_ids": [],
+            "duplicate_instrument_ids": [],
+            "duplicate_ticker_ids": [],
+            "unparseable_instrument_rows": 0,
+            "unparseable_ticker_rows": 0,
+        }
+        add("feed_relation_unclassifiable",
+            detail=f"instrument/ticker relation cannot be classified: {exc}")
 
     metrics = verify_metrics(trace)
     for item in metrics["mismatches"]:
@@ -2036,6 +2337,7 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
         "config_mismatches": config_mismatches,
         "provenance": provenance,
         "feed_status": feed_status,
+        "feed_relations": feed_relations,
         "evidence_grade": evidence_grade,
         "mismatches": mismatches,
         "checked": checked,
@@ -2068,6 +2370,15 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
     neither on its own is evidence-grade (that also needs the config
     provenance, SHA binding, and feed binding of
     verify_trace_integrity).
+
+    PR #34 round 2 (terminology strictness): ``reproducible`` must
+    never be displayed on its own as a PASS. This function therefore
+    also returns the verdict's ``feed_status`` and ``evidence_grade``
+    next to it, so any caller or report that shows reproducibility
+    shows the feed claim alongside it. A cycle whose decisions
+    reproduce from a partial, unbound feed reads reproducible=True
+    with feed_status FEED_COMPLETE_UNBOUND and evidence_grade False —
+    and that is the honest reading, not a pass.
     """
     trace_corrupt = False
     try:
@@ -2089,10 +2400,14 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
         reproducible = False
         reproducibility_status = (
             "trace_corrupt" if trace_corrupt else "trace_missing")
+        feed_status = "FEED_COMPLETE_UNBOUND"
+        evidence_grade = False
     else:
         verdict = verify_trace_integrity(trace)
         reproducible = verdict["status"] == "REPRODUCIBLE"
         reproducibility_status = verdict["status"]
+        feed_status = verdict["feed_status"]
+        evidence_grade = verdict["evidence_grade"]
     return {
         "cycle_id": cycle_id,
         "trace_recorded": trace_recorded,
@@ -2102,4 +2417,6 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
         "complete": bool(trace_recorded and event_recorded and evidence_valid),
         "reproducible": reproducible,
         "reproducibility_status": reproducibility_status,
+        "feed_status": feed_status,
+        "evidence_grade": evidence_grade,
     }
