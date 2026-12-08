@@ -28,7 +28,7 @@ from .scanner import (
     MAX_TICKER_AGE_MS, build_candidates, candle_range_volatility,
     rank_candidates, valid_traded_candle_count,
 )
-from .strategy import Signal, trend_signal_detail, closed_candles
+from .strategy import Signal, bollinger_adx_signal_detail, closed_candles, trend_signal_detail
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,17 @@ class RuntimePolicy:
     min_data_points: int = 51
     fast_ema: int = 20
     slow_ema: int = 50
+    # Lengan C (Demo preregistration 2026-12-08): "bollinger_adx"
+    # selects the Bollinger(30, 2.5) + ADX(14)>25 + +DI>-DI entry
+    # signal. Default stays "ema": every existing caller, test, and
+    # stored trace keeps the EMA 20/50 behaviour. The signal functions
+    # are timeframe-agnostic; the frozen 4H rule is satisfied by
+    # configuring bar="4H" alongside this strategy.
+    strategy: str = "ema"
+    bb_period: int = 30
+    bb_std_mult: float = 2.5
+    adx_period: int = 14
+    adx_threshold: float = 25.0
     max_candle_age_intervals: int = 2
     max_ticker_age_ms: int = 30_000
     entry_plan_policy: EntryPlanPolicy | None = None
@@ -57,6 +68,25 @@ class RuntimePolicy:
             raise ValueError("max_symbols_to_analyze must be in 1..100")
         if self.fast_ema <= 0 or self.slow_ema <= self.fast_ema:
             raise ValueError("EMA periods must satisfy 0 < fast_ema < slow_ema")
+        if self.strategy not in {"ema", "bollinger_adx"}:
+            raise ValueError("strategy must be 'ema' or 'bollinger_adx'")
+        if (isinstance(self.bb_period, bool) or not isinstance(self.bb_period, int)
+                or not 2 <= self.bb_period <= 200):
+            raise ValueError("Bollinger period must be an integer in 2..200")
+        if (isinstance(self.adx_period, bool) or not isinstance(self.adx_period, int)
+                or not 2 <= self.adx_period <= 200):
+            raise ValueError("ADX period must be an integer in 2..200")
+        if (isinstance(self.bb_std_mult, bool)
+                or not isinstance(self.bb_std_mult, (int, float))
+                or not math.isfinite(self.bb_std_mult) or self.bb_std_mult <= 0):
+            raise ValueError("Bollinger multiplier must be a finite positive number")
+        if (isinstance(self.adx_threshold, bool)
+                or not isinstance(self.adx_threshold, (int, float))
+                or not math.isfinite(self.adx_threshold) or self.adx_threshold <= 0):
+            raise ValueError("ADX threshold must be a finite positive number")
+        if self.strategy == "bollinger_adx" and self.min_data_points < 51:
+            raise ValueError(
+                "bollinger_adx requires min_data_points >= 51 (backtest warm-up)")
         numeric = (self.min_quote_volume, self.max_spread_pct,
                    self.min_volatility_pct, self.max_volatility_pct)
         if not all(math.isfinite(x) for x in numeric):
@@ -377,19 +407,39 @@ class ReadOnlyRuntime:
             try:
                 candles = candles_by_id[candidate.inst_id]
                 ticker = tick_by_id[candidate.inst_id]
-                detail = trend_signal_detail(candles, self.policy.fast_ema, self.policy.slow_ema)
-                # Signal is built from the same detail object, never
-                # recomputed: trend_signal() delegates to
-                # trend_signal_detail(), so the two cannot diverge.
-                signal = Signal(detail.action, detail.reason, detail.candle_ts)
                 symbol = self._trace_symbol(traces, candidate.inst_id)
-                self._merge_gates(symbol, [GateResult(
-                    "ema_signal", None,
-                    {"action": detail.action, "reason": detail.reason,
-                     "fast_last": detail.ema_fast_last, "slow_last": detail.ema_slow_last,
-                     "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev,
-                     "candle_ts": detail.candle_ts},
-                    None, COMPARISON_INFO, detail.reason)])
+                if self.policy.strategy == "bollinger_adx":
+                    detail = bollinger_adx_signal_detail(
+                        candles, self.policy.bb_period, self.policy.bb_std_mult,
+                        self.policy.adx_period, self.policy.adx_threshold)
+                    # Signal is built from the same detail object, never
+                    # recomputed, so the trace gate and the reported
+                    # signal cannot diverge.
+                    signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                    self._merge_gates(symbol, [GateResult(
+                        "bollinger_adx_signal", None,
+                        {"action": detail.action, "reason": detail.reason,
+                         "sma30_last": detail.sma30_last,
+                         "bb_upper_last": detail.bb_upper_last,
+                         "close_last": detail.close_last,
+                         "adx_last": detail.adx_last,
+                         "plus_di_last": detail.plus_di_last,
+                         "minus_di_last": detail.minus_di_last,
+                         "candle_ts": detail.candle_ts},
+                        None, COMPARISON_INFO, detail.reason)])
+                else:
+                    detail = trend_signal_detail(candles, self.policy.fast_ema, self.policy.slow_ema)
+                    # Signal is built from the same detail object, never
+                    # recomputed: trend_signal() delegates to
+                    # trend_signal_detail(), so the two cannot diverge.
+                    signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                    self._merge_gates(symbol, [GateResult(
+                        "ema_signal", None,
+                        {"action": detail.action, "reason": detail.reason,
+                         "fast_last": detail.ema_fast_last, "slow_last": detail.ema_slow_last,
+                         "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev,
+                         "candle_ts": detail.candle_ts},
+                        None, COMPARISON_INFO, detail.reason)])
                 if signal.candle_ts <= 0:
                     self._merge_gates(symbol, [GateResult(
                         "signal_computed", False, False, None, COMPARISON_BOOL,

@@ -162,6 +162,12 @@ def main():
     parser.add_argument("--confirm", default="", help="Exact confirmation token for guarded operator commands")
     parser.add_argument("--db", default=os.getenv("NEBULA_DB_PATH", "nebula.sqlite3"))
     parser.add_argument("--bar", default="1H")
+    parser.add_argument("--strategy", default="ema",
+                        choices=["ema", "bollinger_adx"],
+                        help="Signal strategy: ema (EMA 20/50, default) or "
+                             "bollinger_adx (Lengan C: Bollinger 30, 2.5 + "
+                             "ADX 14 > 25; use with --bar 4H for the frozen "
+                             "Demo rule)")
     parser.add_argument("--data", help="Local ascending OHLCV CSV for offline backtest or dataset audit")
     parser.add_argument("--symbol", help="USDT Spot symbol for public history download, e.g. BTC-USDT")
     parser.add_argument("--candles", type=int, default=2000, help="Number of confirmed historical candles to fetch (60..100000)")
@@ -396,12 +402,14 @@ def main():
                 max_notional_quote=args.plan_max_notional_quote,
                 fee_bps=settings.fee_bps,
                 slippage_bps=settings.slippage_bps,
+                # Lengan C: fixed 2% SL / 6% TP instead of the ATR stop.
+                stop_mode="fixed_pct" if args.strategy == "bollinger_adx" else "atr",
             )
         except ValueError as exc:
             parser.error(f"invalid candidate-plan sizing policy: {exc}")
         state = StateStore(args.db)
         report = run_read_only_preflight(
-            client, state, settings, bar=args.bar,
+            client, state, settings, bar=args.bar, strategy=args.strategy,
             entry_plan_policy=plan_policy,
         )
         emit_result(json.dumps(report, indent=2, sort_keys=True))
@@ -483,11 +491,14 @@ def main():
                 max_notional_quote=args.plan_max_notional_quote,
                 fee_bps=settings.fee_bps,
                 slippage_bps=settings.slippage_bps,
+                # Lengan C: fixed 2% SL / 6% TP instead of the ATR stop.
+                stop_mode="fixed_pct" if args.strategy == "bollinger_adx" else "atr",
             )
         except ValueError as exc:
             parser.error(f"invalid candidate-plan sizing policy: {exc}")
     state = StateStore(args.db)
-    policy = RuntimePolicy(bar=args.bar, entry_plan_policy=plan_policy)
+    policy = RuntimePolicy(bar=args.bar, strategy=args.strategy,
+                           entry_plan_policy=plan_policy)
     runtime = ReadOnlyRuntime(client, state, policy=policy)
     emit_result(result_json(runtime.run_once()))
 
