@@ -127,6 +127,7 @@ def verify_execution_key_auth(client) -> dict:
 
 def run_read_only_preflight(client, state_store, settings, *,
                             bar: str = "1H",
+                            strategy: str = "ema",
                             entry_plan_policy: EntryPlanPolicy,
                             clock_ms=None) -> dict:
     """Run one market scan and preflight only the highest-ranked buy candidate.
@@ -155,7 +156,8 @@ def run_read_only_preflight(client, state_store, settings, *,
     runtime = ReadOnlyRuntime(
         client,
         state_store,
-        policy=RuntimePolicy(bar=bar, entry_plan_policy=entry_plan_policy),
+        policy=RuntimePolicy(bar=bar, strategy=strategy,
+                             entry_plan_policy=entry_plan_policy),
     )
     analysis = runtime.run_once()
     candidate_signal = next(

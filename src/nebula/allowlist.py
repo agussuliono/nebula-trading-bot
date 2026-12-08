@@ -33,6 +33,16 @@ DEMO_ALLOWLISTED_INSTRUMENTS = frozenset(
     f"{asset}-USDT" for asset in DEMO_ASSET_ALLOWLIST
 )
 
+# Lengan C (Bollinger+ADX) preregistration scope 2026-12-08: the
+# frozen experiment covers ONLY these two instruments, a strict
+# subset of the Demo allowlist above. This is a strategy-scope
+# restriction, not a second Demo allowlist: it can only narrow what
+# the bollinger_adx strategy may rank/signal/plan, never widen what
+# the Demo key permits. Like the allowlist it is a module constant
+# with no environment override; changing the pair requires a code
+# change, review, and a new preregistration.
+LENGAN_C_PAIRS = frozenset({"BTC-USDT", "ETH-USDT"})
+
 _INST_ID_RE = re.compile(r"^([A-Z0-9]{2,20})-USDT$")
 
 REASON_ALLOWED = "allowed"

@@ -454,21 +454,37 @@ def build_candidates(instruments: list[dict], tickers: list[dict], *, now_ms: in
     return out
 
 
+def is_valid_traded_candle(row) -> bool:
+    """True when one confirmed candle row has finite positive OHLCV
+    and a consistent range — i.e. it actually traded."""
+    try:
+        open_px, high, low, close, volume = (float(row[i]) for i in range(1, 6))
+    except (ValueError, TypeError, IndexError, OverflowError):
+        return False
+    return (all(math.isfinite(v) and v > 0 for v in
+                (open_px, high, low, close, volume))
+            and high >= max(open_px, close, low)
+            and low <= min(open_px, close, high))
+
+
 def valid_traded_candle_count(candles: list[list[str]]) -> int:
     """Count confirmed candles with finite positive OHLCV suitable for analysis."""
     from .strategy import closed_candles
-    count = 0
-    for row in closed_candles(candles):
-        try:
-            open_px, high, low, close, volume = (float(row[i]) for i in range(1, 6))
-            if (all(math.isfinite(v) and v > 0 for v in
-                    (open_px, high, low, close, volume))
-                    and high >= max(open_px, close, low)
-                    and low <= min(open_px, close, high)):
-                count += 1
-        except (ValueError, TypeError, IndexError, OverflowError):
-            continue
-    return count
+    return sum(1 for row in closed_candles(candles)
+               if is_valid_traded_candle(row))
+
+
+def signal_candle_traded(candles: list[list[str]]) -> bool:
+    """True when the latest confirmed (signal) candle actually traded.
+
+    C-07: valid_traded_candle_count alone cannot stop a buy signal on
+    a zero-volume signal candle when enough earlier candles traded.
+    The Bollinger+ADX runtime requires the signal candle itself to
+    be a valid traded candle; the indicator formula is unchanged.
+    """
+    from .strategy import closed_candles
+    rows = closed_candles(candles)
+    return bool(rows) and is_valid_traded_candle(rows[-1])
 
 
 def candle_range_volatility(candles: list[list[str]], window: int = 24) -> tuple[float, int]:

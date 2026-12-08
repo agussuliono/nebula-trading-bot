@@ -67,12 +67,14 @@ def test_preflight_once_accepts_paired_limits_and_invokes_read_only_orchestrator
     monkeypatch.setattr("nebula.cli.OkxDemoClient", lambda configured: object())
     monkeypatch.setattr("nebula.cli.StateStore", lambda path: "state")
 
-    def run_preflight(client, state, configured, *, bar, entry_plan_policy):
+    def run_preflight(client, state, configured, *, bar, strategy,
+                      entry_plan_policy):
         calls.update({
             "client": client,
             "state": state,
             "settings": configured,
             "bar": bar,
+            "strategy": strategy,
             "risk_budget": entry_plan_policy.risk_budget_quote,
             "max_notional": entry_plan_policy.max_notional_quote,
         })
@@ -89,6 +91,7 @@ def test_preflight_once_accepts_paired_limits_and_invokes_read_only_orchestrator
     assert calls["state"] == "state"
     assert calls["settings"] is settings
     assert calls["bar"] == "1H"
+    assert calls["strategy"] == "ema"
     from decimal import Decimal
     assert Decimal(str(calls["risk_budget"])) == Decimal("5")
     assert Decimal(str(calls["max_notional"])) == Decimal("100")

@@ -11,7 +11,7 @@ import math
 import os
 
 from .allowlist import (
-    ALLOWLIST_VERSION,
+    ALLOWLIST_VERSION, LENGAN_C_PAIRS,
     AllowlistAuditError,
     record_allowlist_rejection,
 )
@@ -26,9 +26,9 @@ from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
 from .scanner import (
     MAX_TICKER_AGE_MS, build_candidates, candle_range_volatility,
-    rank_candidates, valid_traded_candle_count,
+    rank_candidates, signal_candle_traded, valid_traded_candle_count,
 )
-from .strategy import Signal, trend_signal_detail, closed_candles
+from .strategy import Signal, bollinger_adx_signal_detail, closed_candles, trend_signal_detail
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,22 @@ class RuntimePolicy:
     min_data_points: int = 51
     fast_ema: int = 20
     slow_ema: int = 50
+    # Lengan C (Demo preregistration 2026-12-08): "bollinger_adx"
+    # selects the Bollinger(30, 2.5) + ADX(14)>25 + +DI>-DI entry
+    # signal. Default stays "ema": every existing caller, test, and
+    # stored trace keeps the EMA 20/50 behaviour. The signal functions
+    # are timeframe-agnostic; the frozen scope is enforced in
+    # __post_init__ (audit C-04 + reaudit-3): bollinger_adx on any
+    # other bar, or with non-frozen indicator parameters, is
+    # rejected, so no caller — CLI, preflight, or programmatic — can
+    # run it off the preregistration. The frozen pair scope
+    # (BTC-USDT/ETH-USDT, allowlist.LENGAN_C_PAIRS) is enforced as a
+    # recorded gate in the candle stage.
+    strategy: str = "ema"
+    bb_period: int = 30
+    bb_std_mult: float = 2.5
+    adx_period: int = 14
+    adx_threshold: float = 25.0
     max_candle_age_intervals: int = 2
     max_ticker_age_ms: int = 30_000
     entry_plan_policy: EntryPlanPolicy | None = None
@@ -57,6 +73,48 @@ class RuntimePolicy:
             raise ValueError("max_symbols_to_analyze must be in 1..100")
         if self.fast_ema <= 0 or self.slow_ema <= self.fast_ema:
             raise ValueError("EMA periods must satisfy 0 < fast_ema < slow_ema")
+        if self.strategy not in {"ema", "bollinger_adx"}:
+            raise ValueError("strategy must be 'ema' or 'bollinger_adx'")
+        if (isinstance(self.bb_period, bool) or not isinstance(self.bb_period, int)
+                or not 2 <= self.bb_period <= 200):
+            raise ValueError("Bollinger period must be an integer in 2..200")
+        if (isinstance(self.adx_period, bool) or not isinstance(self.adx_period, int)
+                or not 2 <= self.adx_period <= 200):
+            raise ValueError("ADX period must be an integer in 2..200")
+        if (isinstance(self.bb_std_mult, bool)
+                or not isinstance(self.bb_std_mult, (int, float))
+                or not math.isfinite(self.bb_std_mult) or self.bb_std_mult <= 0):
+            raise ValueError("Bollinger multiplier must be a finite positive number")
+        if (isinstance(self.adx_threshold, bool)
+                or not isinstance(self.adx_threshold, (int, float))
+                or not math.isfinite(self.adx_threshold) or self.adx_threshold <= 0):
+            raise ValueError("ADX threshold must be a finite positive number")
+        if self.strategy == "bollinger_adx" and self.min_data_points < 51:
+            raise ValueError(
+                "bollinger_adx requires min_data_points >= 51 (backtest warm-up)")
+        if self.strategy == "bollinger_adx" and self.bar != "4H":
+            raise ValueError(
+                "bollinger_adx is frozen to 4H bars "
+                "(Lengan C preregistration 2026-12-08); "
+                f"bar must be '4H', got {self.bar!r}")
+        if self.strategy == "bollinger_adx":
+            # Reaudit-3: the indicator parameters are frozen too.
+            # _adx_di seeds ADX from 14 DX values regardless of
+            # adx_period, so a non-14 policy would silently run a
+            # different experiment than the one registered; the
+            # same holds for the Bollinger period/multiplier and
+            # the ADX threshold. EMA never reads these fields and
+            # is not locked.
+            frozen = (("bb_period", self.bb_period, 30),
+                      ("bb_std_mult", self.bb_std_mult, 2.5),
+                      ("adx_period", self.adx_period, 14),
+                      ("adx_threshold", self.adx_threshold, 25.0))
+            for field, value, expected in frozen:
+                if value != expected:
+                    raise ValueError(
+                        f"bollinger_adx {field} is frozen to "
+                        f"{expected!r} (Lengan C preregistration "
+                        f"2026-12-08); got {value!r}")
         numeric = (self.min_quote_volume, self.max_spread_pct,
                    self.min_volatility_pct, self.max_volatility_pct)
         if not all(math.isfinite(x) for x in numeric):
@@ -228,6 +286,7 @@ class ReadOnlyRuntime:
         candles_by_id = {}
         stale = []
         data_quality_rejected = []
+        pair_rejected = []
         errors = []
         interval = self.BAR_MS[self.policy.bar]
 
@@ -318,6 +377,28 @@ class ReadOnlyRuntime:
                         "required": self.policy.min_data_points,
                     })
                     continue
+                if self.policy.strategy == "bollinger_adx":
+                    # C-07: the signal candle itself must have traded.
+                    # data_points alone passes when enough EARLIER
+                    # candles traded, which would let a buy signal be
+                    # computed on a zero-volume signal candle. EMA
+                    # behaviour is unchanged (no gate, no rejection).
+                    traded = signal_candle_traded(candles)
+                    self._merge_gates(symbol, [GateResult(
+                        "signal_candle_traded", traded, traded, None,
+                        COMPARISON_BOOL,
+                        "" if traded
+                        else "signal candle has no traded volume "
+                             "(latest closed candle is not a valid "
+                             "traded candle)")])
+                    if not traded:
+                        data_quality_rejected.append({
+                            "instrument": candidate.inst_id,
+                            "valid_traded_candles": points,
+                            "required": self.policy.min_data_points,
+                            "reason": "signal_candle_not_traded",
+                        })
+                        continue
                 volatility, volatility_points = candle_range_volatility(candles, window=24)
                 vol_ok = volatility_points >= 1
                 self._merge_gates(symbol, [GateResult(
@@ -330,6 +411,28 @@ class ReadOnlyRuntime:
                         "required": self.policy.min_data_points,
                     })
                     continue
+                if self.policy.strategy == "bollinger_adx":
+                    # Reaudit-3: the preregistration freezes the
+                    # experiment to BTC-USDT/ETH-USDT. A symbol
+                    # outside the pair that passed every data gate
+                    # is rejected here — recorded as an explicit
+                    # gate, never enriched — so it cannot enter
+                    # ranking, signal, or plan. EMA keeps the full
+                    # allowlist universe (no gate, no rejection).
+                    in_pair = candidate.inst_id in LENGAN_C_PAIRS
+                    self._merge_gates(symbol, [GateResult(
+                        "lengan_c_pair", in_pair, in_pair, None,
+                        COMPARISON_BOOL,
+                        "" if in_pair
+                        else "outside the frozen Lengan C pair "
+                             "(BTC-USDT, ETH-USDT); preregistration "
+                             "2026-12-08")])
+                    if not in_pair:
+                        pair_rejected.append({
+                            "instrument": candidate.inst_id,
+                            "reason": "outside_frozen_lengan_c_pair",
+                        })
+                        continue
                 candles_by_id[candidate.inst_id] = candles
                 enriched.append(type(candidate)(candidate.inst_id, candidate.quote_volume,
                                                 candidate.spread_pct, volatility,
@@ -377,19 +480,39 @@ class ReadOnlyRuntime:
             try:
                 candles = candles_by_id[candidate.inst_id]
                 ticker = tick_by_id[candidate.inst_id]
-                detail = trend_signal_detail(candles, self.policy.fast_ema, self.policy.slow_ema)
-                # Signal is built from the same detail object, never
-                # recomputed: trend_signal() delegates to
-                # trend_signal_detail(), so the two cannot diverge.
-                signal = Signal(detail.action, detail.reason, detail.candle_ts)
                 symbol = self._trace_symbol(traces, candidate.inst_id)
-                self._merge_gates(symbol, [GateResult(
-                    "ema_signal", None,
-                    {"action": detail.action, "reason": detail.reason,
-                     "fast_last": detail.ema_fast_last, "slow_last": detail.ema_slow_last,
-                     "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev,
-                     "candle_ts": detail.candle_ts},
-                    None, COMPARISON_INFO, detail.reason)])
+                if self.policy.strategy == "bollinger_adx":
+                    detail = bollinger_adx_signal_detail(
+                        candles, self.policy.bb_period, self.policy.bb_std_mult,
+                        self.policy.adx_period, self.policy.adx_threshold)
+                    # Signal is built from the same detail object, never
+                    # recomputed, so the trace gate and the reported
+                    # signal cannot diverge.
+                    signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                    self._merge_gates(symbol, [GateResult(
+                        "bollinger_adx_signal", None,
+                        {"action": detail.action, "reason": detail.reason,
+                         "sma30_last": detail.sma30_last,
+                         "bb_upper_last": detail.bb_upper_last,
+                         "close_last": detail.close_last,
+                         "adx_last": detail.adx_last,
+                         "plus_di_last": detail.plus_di_last,
+                         "minus_di_last": detail.minus_di_last,
+                         "candle_ts": detail.candle_ts},
+                        None, COMPARISON_INFO, detail.reason)])
+                else:
+                    detail = trend_signal_detail(candles, self.policy.fast_ema, self.policy.slow_ema)
+                    # Signal is built from the same detail object, never
+                    # recomputed: trend_signal() delegates to
+                    # trend_signal_detail(), so the two cannot diverge.
+                    signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                    self._merge_gates(symbol, [GateResult(
+                        "ema_signal", None,
+                        {"action": detail.action, "reason": detail.reason,
+                         "fast_last": detail.ema_fast_last, "slow_last": detail.ema_slow_last,
+                         "fast_prev": detail.ema_fast_prev, "slow_prev": detail.ema_slow_prev,
+                         "candle_ts": detail.candle_ts},
+                        None, COMPARISON_INFO, detail.reason)])
                 if signal.candle_ts <= 0:
                     self._merge_gates(symbol, [GateResult(
                         "signal_computed", False, False, None, COMPARISON_BOOL,
@@ -505,6 +628,7 @@ class ReadOnlyRuntime:
             "decision_trace": trace.summary(),
             "stale_instruments": stale,
             "data_quality_rejected": data_quality_rejected,
+            "lengan_c_pair_rejected": pair_rejected,
             "errors": errors,
             "position_lock_active": bool(lock),
             "risk_controls": breaker_status,

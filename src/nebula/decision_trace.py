@@ -38,12 +38,13 @@ could not be recovered from any public source.
 
 ``replay_pipeline`` goes one step further (F-01): it re-runs the actual
 pipeline — ``build_candidates``, the candle stage, ``rank_candidates``
-and ``trend_signal_detail`` — from the raw feed stored in the trace
-header, and ``compare_decisions`` diffs the replayed trace against the
-stored one. ``verify_trace_integrity`` is the single choke point that
-combines the replay, the metric verification (including the candle
-SHA-256 check, F-02, and the full EMA action/reason/candle-timestamp
-recompute, F-03), the per-stage required-gate contract (F-04/F-09) and
+and the configured signal detail function — from the raw feed stored
+in the trace header, and ``compare_decisions`` diffs the replayed trace
+against the stored one. ``verify_trace_integrity`` is the single choke
+point that combines the replay, the metric verification (including the
+candle SHA-256 check, F-02, and the full signal action/reason/
+candle-timestamp recompute, F-03), the per-stage required-gate contract
+(F-04/F-09) and
 the source-SHA validity check (F-06). Any mandatory check that cannot
 run — a missing raw snapshot, missing candles for an analysed symbol, an
 unparseable configuration — makes the result NOT_REPRODUCIBLE, never
@@ -1033,10 +1034,39 @@ def allowlist_sha256() -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+#: Version of the policy-config schema written into every trace.
+#: Version 2 (audit C-05) adds this marker itself: a config carrying
+#: it must also carry every strategy field, so a new-schema trace
+#: that lost its strategy fields is rejected fail-closed instead of
+#: silently defaulting to EMA. A config WITHOUT the marker predates
+#: it: missing strategy fields there are legacy EMA by construction
+#: ONLY when the trace carries no other new-era artifact — see
+#: check_strategy_era(), which supplies the era evidence that does
+#: not depend on this marker alone (reaudit C-05).
+CONFIG_SCHEMA_VERSION = 2
+
+#: The strategy identity a new-era config must carry in full.
+_STRATEGY_FIELDS = ("strategy", "bb_period", "bb_std_mult",
+                    "adx_period", "adx_threshold")
+_STRATEGY_DEFAULTS = {
+    "strategy": "ema",
+    "bb_period": 30,
+    "bb_std_mult": 2.5,
+    "adx_period": 14,
+    "adx_threshold": 25.0,
+}
+#: Gates only the Bollinger+ADX runtime records. Their presence on
+#: any symbol proves the cycle ran the new strategy, whatever the
+#: config claims.
+_BOLLINGER_ERA_GATES = {"bollinger_adx_signal", "signal_candle_traded",
+                        "lengan_c_pair"}
+
+
 def policy_config(policy) -> dict:
     """Serialize a RuntimePolicy so the trace pins the exact configuration."""
     entry_plan = policy.entry_plan_policy
     return {
+        "config_schema_version": CONFIG_SCHEMA_VERSION,
         "bar": policy.bar,
         "candle_limit": policy.candle_limit,
         "max_symbols_to_analyze": policy.max_symbols_to_analyze,
@@ -1048,6 +1078,11 @@ def policy_config(policy) -> dict:
         "min_data_points": policy.min_data_points,
         "fast_ema": policy.fast_ema,
         "slow_ema": policy.slow_ema,
+        "strategy": policy.strategy,
+        "bb_period": policy.bb_period,
+        "bb_std_mult": policy.bb_std_mult,
+        "adx_period": policy.adx_period,
+        "adx_threshold": policy.adx_threshold,
         "max_candle_age_intervals": policy.max_candle_age_intervals,
         "max_ticker_age_ms": policy.max_ticker_age_ms,
         "entry_plan_policy": None if entry_plan is None else str(entry_plan),
@@ -1155,10 +1190,19 @@ def verify_metrics(trace: DecisionTrace) -> dict:
     is compared — action, reason, candle timestamp, and all four EMA
     values. Flipping the action (for example hold -> buy) while leaving
     the EMA values untouched is caught, because the action is part of
-    the comparison.
+    the comparison. The same whole-result recompute applies to the
+    Bollinger+ADX signal gate (``bollinger_adx_signal``) when the
+    trace's strategy is ``bollinger_adx``: action, reason, candle
+    timestamp, and all six indicator values are compared.
     """
-    from .scanner import candle_range_volatility, valid_traded_candle_count
-    from .strategy import closed_candles, trend_signal_detail
+    from .allowlist import LENGAN_C_PAIRS
+    from .scanner import (
+        candle_range_volatility, signal_candle_traded,
+        valid_traded_candle_count,
+    )
+    from .strategy import (
+        bollinger_adx_signal_detail, closed_candles, trend_signal_detail,
+    )
 
     mismatches = []
     checked = 0
@@ -1186,6 +1230,13 @@ def verify_metrics(trace: DecisionTrace) -> dict:
         if age_gate is not None and instrument.get("listTime") not in (None, ""):
             recomputed = (trace.now_ms - int(instrument["listTime"])) // 86_400_000
             check(symbol.instrument, "listing_age", age_gate.value, recomputed)
+        # Reaudit-3: the frozen-pair claim is recomputed from the
+        # instrument id alone — a flipped pair verdict cannot hide
+        # behind the stored gate value.
+        pair_gate = symbol.gate("lengan_c_pair")
+        if pair_gate is not None:
+            check(symbol.instrument, "lengan_c_pair", pair_gate.value,
+                  symbol.instrument in LENGAN_C_PAIRS)
         # F-02: verify the candle snapshot hash before trusting any
         # metric derived from the candles.
         vol_available = symbol.gate("volatility_available")
@@ -1245,6 +1296,13 @@ def verify_metrics(trace: DecisionTrace) -> dict:
                 if points_gate is not None:
                     check(symbol.instrument, "data_points", points_gate.value,
                           valid_traded_candle_count(symbol.candles))
+                # C-07: the signal-candle traded claim is recomputed
+                # from the stored candles, like every other metric.
+                traded_gate = symbol.gate("signal_candle_traded")
+                if traded_gate is not None:
+                    check(symbol.instrument, "signal_candle_traded",
+                          traded_gate.value,
+                          signal_candle_traded(symbol.candles))
                 vol_gate = symbol.gate("volatility")
                 if vol_gate is not None:
                     recomputed, _ = candle_range_volatility(symbol.candles, window=24)
@@ -1279,13 +1337,50 @@ def verify_metrics(trace: DecisionTrace) -> dict:
                         ):
                             check(symbol.instrument, f"ema_signal.{key}",
                                   stored_value.get(key), recomputed)
-        elif symbol.gate("ema_signal") is not None:
+                # F-03 (Bollinger+ADX): same whole-result recompute for
+                # the bollinger_adx_signal gate — action, reason, candle
+                # timestamp, and all six indicator values.
+                bb_gate = symbol.gate("bollinger_adx_signal")
+                if bb_gate is not None:
+                    bb_period = trace.config.get("bb_period", 30)
+                    bb_mult = trace.config.get("bb_std_mult", 2.5)
+                    adx_period = trace.config.get("adx_period", 14)
+                    adx_threshold = trace.config.get("adx_threshold", 25.0)
+                    try:
+                        detail = bollinger_adx_signal_detail(
+                            symbol.candles, bb_period, bb_mult,
+                            adx_period, adx_threshold)
+                    except (ValueError, TypeError) as exc:
+                        checked += 1
+                        mismatches.append({"instrument": symbol.instrument,
+                                           "gate": "bollinger_adx_signal",
+                                           "stored": bb_gate.value, "recomputed": None,
+                                           "detail": f"Bollinger+ADX recompute failed: {exc}"})
+                    else:
+                        stored_value = (
+                            bb_gate.value if isinstance(bb_gate.value, dict) else {}
+                        )
+                        for key, recomputed in (
+                            ("action", detail.action),
+                            ("reason", detail.reason),
+                            ("candle_ts", detail.candle_ts),
+                            ("sma30_last", detail.sma30_last),
+                            ("bb_upper_last", detail.bb_upper_last),
+                            ("close_last", detail.close_last),
+                            ("adx_last", detail.adx_last),
+                            ("plus_di_last", detail.plus_di_last),
+                            ("minus_di_last", detail.minus_di_last),
+                        ):
+                            check(symbol.instrument, f"bollinger_adx_signal.{key}",
+                                  stored_value.get(key), recomputed)
+        elif symbol.gate("ema_signal") is not None or symbol.gate("bollinger_adx_signal") is not None:
+            gate = symbol.gate("ema_signal") or symbol.gate("bollinger_adx_signal")
             checked += 1
             mismatches.append({"instrument": symbol.instrument,
-                               "gate": "ema_signal",
-                               "stored": symbol.gate("ema_signal").value,
+                               "gate": gate.gate,
+                               "stored": gate.value,
                                "recomputed": None,
-                               "detail": "EMA signal recorded without stored candles"})
+                               "detail": "signal recorded without stored candles"})
     return {"mismatches": mismatches, "checked": checked}
 
 
@@ -1323,18 +1418,26 @@ _GATE_SCHEMA = {
     "closed_candles": {COMPARISON_INFO: ("int?", None)},
     "candle_fresh": {COMPARISON_LTE: ("int?", "int")},
     "data_points": {COMPARISON_GTE: ("number", "number")},
+    "signal_candle_traded": {COMPARISON_BOOL: ("bool", None)},
     "volatility_available": {COMPARISON_GTE: ("int", "int")},
+    "lengan_c_pair": {COMPARISON_BOOL: ("bool", None)},
     "candle_stage_error": {COMPARISON_BOOL: ("bool", None)},
     "duplicate_candidate": {COMPARISON_BOOL: ("bool", None)},
     "candidate_well_formed": {COMPARISON_BOOL: ("bool", None)},
     "volatility": {COMPARISON_RANGE: ("number", "pair")},
     "ema_signal": {COMPARISON_INFO: ("dict?", None)},
+    "bollinger_adx_signal": {COMPARISON_INFO: ("dict?", None)},
     "signal_computed": {COMPARISON_BOOL: ("bool", None)},
 }
 
 _EMA_SIGNAL_KEYS = {
     "action", "reason", "candle_ts", "fast_last", "slow_last",
     "fast_prev", "slow_prev",
+}
+
+_BOLLINGER_ADX_SIGNAL_KEYS = {
+    "action", "reason", "candle_ts", "sma30_last", "bb_upper_last",
+    "close_last", "adx_last", "plus_di_last", "minus_di_last",
 }
 
 
@@ -1433,6 +1536,24 @@ def _validate_gate_schema(symbol: SymbolTrace, gate: GateResult) -> list[dict]:
                 if value is not None and not _is_number(value):
                     add(f"ema_signal.{key} must be a number or None, got "
                         f"{value!r}")
+    if gate.gate == "bollinger_adx_signal" and isinstance(gate.value, dict):
+        keys = set(gate.value)
+        if keys != _BOLLINGER_ADX_SIGNAL_KEYS:
+            add(f"bollinger_adx_signal value must carry exactly the keys "
+                f"{sorted(_BOLLINGER_ADX_SIGNAL_KEYS)}, got {sorted(keys)}")
+        else:
+            for key in ("action", "reason"):
+                if not isinstance(gate.value[key], str):
+                    add(f"bollinger_adx_signal.{key} must be a string, got "
+                        f"{gate.value[key]!r}")
+            if not _is_int(gate.value["candle_ts"]):
+                add("bollinger_adx_signal.candle_ts must be an integer")
+            for key in ("sma30_last", "bb_upper_last", "close_last",
+                        "adx_last", "plus_di_last", "minus_di_last"):
+                value = gate.value[key]
+                if value is not None and not _is_number(value):
+                    add(f"bollinger_adx_signal.{key} must be a number or "
+                        f"None, got {value!r}")
     return mismatches
 
 
@@ -1463,18 +1584,44 @@ def _validate_gate_dependencies(symbol: SymbolTrace) -> list[dict]:
     if symbol.gate("data_points") is not None and not _passed("candle_fresh"):
         add("data_points", "data_points recorded without a passing "
                            "candle_fresh gate")
+    if symbol.gate("signal_candle_traded") is not None \
+            and not _passed("data_points"):
+        add("signal_candle_traded", "signal_candle_traded recorded "
+                                    "without a passing data_points gate")
     if symbol.gate("volatility_available") is not None \
             and not _passed("data_points"):
         add("volatility_available", "volatility_available recorded "
                                     "without a passing data_points gate")
+    traded = symbol.gate("signal_candle_traded")
+    if symbol.gate("volatility_available") is not None \
+            and traded is not None and traded.passed is not True:
+        add("volatility_available", "volatility_available recorded "
+                                    "although the signal candle did "
+                                    "not trade")
     if symbol.gate("volatility") is not None \
             and not _passed("volatility_available"):
         add("volatility", "volatility recorded without a passing "
                           "volatility_available gate")
+    # Reaudit-3: the frozen-pair gate is evaluated only after
+    # volatility_available passes, and a symbol it rejects is never
+    # enriched — so no rank gate may follow a failed pair gate.
+    if symbol.gate("lengan_c_pair") is not None \
+            and not _passed("volatility_available"):
+        add("lengan_c_pair", "lengan_c_pair recorded without a "
+                             "passing volatility_available gate")
+    pair = symbol.gate("lengan_c_pair")
+    if symbol.gate("volatility") is not None \
+            and pair is not None and pair.passed is not True:
+        add("volatility", "volatility recorded although the symbol "
+                          "is outside the frozen Lengan C pair")
     if symbol.gate("ema_signal") is not None \
             and not _passed("volatility"):
         add("ema_signal", "ema_signal recorded without a passing "
                           "volatility gate")
+    if symbol.gate("bollinger_adx_signal") is not None \
+            and not _passed("volatility"):
+        add("bollinger_adx_signal", "bollinger_adx_signal recorded "
+                                     "without a passing volatility gate")
     fresh = symbol.gate("candle_fresh")
     if fresh is not None and fresh.passed is True \
             and symbol.gate("closed_candles") is None:
@@ -1507,11 +1654,12 @@ _UNIVERSE_GATES = _PREFILTER_GATES | {"volume_rank_analysis"}
 _ANALYSIS_GATES = _UNIVERSE_GATES | {
     "quote_volume", "spread", "listing_age", "candle_fetch",
     "closed_candles", "candle_fresh", "data_points",
-    "volatility_available", "candle_stage_error",
+    "signal_candle_traded", "volatility_available", "lengan_c_pair",
+    "candle_stage_error",
 }
 _RANKED_GATES = _ANALYSIS_GATES | {
     "duplicate_candidate", "candidate_well_formed", "volatility",
-    "ema_signal", "signal_computed",
+    "ema_signal", "bollinger_adx_signal", "signal_computed",
 }
 _STAGE_GATES = {
     "prefilter": _PREFILTER_GATES,
@@ -1591,12 +1739,69 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                     required.add("data_points")
                     points = symbol.gate("data_points")
                     if points is not None and points.passed is True:
-                        required.add("volatility_available")
+                        # C-07: a Bollinger+ADX cycle that got past
+                        # data_points must record whether the signal
+                        # candle traded; an EMA cycle never records
+                        # the gate, so its presence there is foreign.
+                        if trace.config.get("strategy") == "bollinger_adx":
+                            required.add("signal_candle_traded")
+                        elif "signal_candle_traded" in present:
+                            mismatches.append({
+                                "instrument": symbol.instrument,
+                                "kind": "unexpected_gate",
+                                "gate": "signal_candle_traded",
+                                "stage": symbol.stage,
+                                "detail": "signal_candle_traded is only "
+                                          "evaluated for the "
+                                          "bollinger_adx strategy",
+                            })
+                        traded = symbol.gate("signal_candle_traded")
+                        if traded is None or traded.passed is True:
+                            required.add("volatility_available")
+                        # Reaudit-3: a Bollinger+ADX cycle that got
+                        # past volatility_available must record the
+                        # frozen-pair verdict; an EMA cycle never
+                        # records the gate, so its presence there is
+                        # foreign. (A pair gate without a passing
+                        # volatility_available is caught by the
+                        # dependency check.)
+                        vol_available = symbol.gate("volatility_available")
+                        if vol_available is not None \
+                                and vol_available.passed is True:
+                            if trace.config.get("strategy") == "bollinger_adx":
+                                required.add("lengan_c_pair")
+                            elif "lengan_c_pair" in present:
+                                mismatches.append({
+                                    "instrument": symbol.instrument,
+                                    "kind": "unexpected_gate",
+                                    "gate": "lengan_c_pair",
+                                    "stage": symbol.stage,
+                                    "detail": "lengan_c_pair is only "
+                                              "evaluated for the "
+                                              "bollinger_adx strategy",
+                                })
         if symbol.stage == "ranked":
             required |= {"duplicate_candidate", "candidate_well_formed",
                          "volatility"}
             if "signal_computed" not in present:
-                required.add("ema_signal")
+                # The required signal gate follows the trace's strategy:
+                # "bollinger_adx" records bollinger_adx_signal, any
+                # other strategy (including traces that predate the
+                # strategy field, which are EMA by construction)
+                # records ema_signal. The other signal gate must not
+                # appear on the same symbol either — it is caught by
+                # the unexpected-gate loop below.
+                required.add("bollinger_adx_signal" if trace.config.get(
+                    "strategy") == "bollinger_adx" else "ema_signal")
+            if symbol.gate("ema_signal") is not None \
+                    and symbol.gate("bollinger_adx_signal") is not None:
+                mismatches.append({
+                    "instrument": symbol.instrument,
+                    "kind": "unexpected_gate",
+                    "gate": "bollinger_adx_signal", "stage": symbol.stage,
+                    "detail": "both signal gates recorded for one symbol; "
+                              "the runtime records exactly one",
+                })
             computed = symbol.gate("signal_computed")
             if computed is not None and computed.passed is not False:
                 mismatches.append({
@@ -1648,6 +1853,117 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# C-05 (reaudit): strategy-era evidence beyond the in-config marker
+# ---------------------------------------------------------------------------
+
+def check_strategy_era(trace: DecisionTrace) -> list[dict]:
+    """Fail closed when a new-era trace lost its strategy identity.
+
+    The config_schema_version marker alone cannot prove era: deleting
+    the marker together with the strategy fields used to make a
+    new-era trace read as legacy EMA. Era is therefore proven by ANY
+    new-era artifact the record really carries:
+
+    - the config_schema_version marker;
+    - any strategy field in config (pre-marker PR #36 traces carry
+      all five; a partial set is identity loss, not legacy);
+    - a fixed_pct entry-plan policy string in config (fixed_pct
+      exists only for Lengan C; the CLI sets it only alongside
+      bollinger_adx);
+    - a Bollinger+ADX-only gate (bollinger_adx_signal on ranked
+      symbols, signal_candle_traded on symbols that passed
+      data_points, lengan_c_pair on symbols that passed
+      volatility_available) on any symbol.
+
+    When era evidence exists, the strategy identity must be complete
+    (all five fields); otherwise the trace is NOT_REPRODUCIBLE with
+    the cause named — never silently read as legacy EMA. Gates that
+    contradict a complete config identity (Bollinger gates under an
+    EMA config, an EMA signal gate under a Bollinger config) are
+    likewise mismatches, as is a fixed_pct plan string under a
+    complete non-Bollinger identity (reaudit-3: fixed_pct was era
+    evidence only against incomplete identity, so a complete EMA
+    identity carrying it replayed clean). A trace with no era
+    artifact at all is legacy EMA and keeps its historical replay.
+
+    ``bar == "4H"`` is deliberately NOT era evidence: EMA on 4H is a
+    legitimate configuration, and treating 4H as new-era would break
+    historical EMA 4H replay. The residual is a Bollinger cycle in
+    which no symbol passed data_points (so no era gate was recorded)
+    whose marker and strategy fields were also deleted: nothing in
+    the record then distinguishes it from a legacy EMA cycle, and
+    its all-blocked decisions genuinely reproduce as EMA. No buy can
+    hide that way — a buy requires a ranked symbol, which always
+    carries the bollinger_adx_signal era gate.
+    """
+    config = trace.config if isinstance(trace.config, dict) else {}
+    present_fields = [f for f in _STRATEGY_FIELDS if f in config]
+    bollinger_gate_symbols = [
+        s.instrument for s in trace.symbols
+        if any(g.gate in _BOLLINGER_ERA_GATES for g in s.gates)]
+    ema_gate_symbols = [
+        s.instrument for s in trace.symbols
+        if s.gate("ema_signal") is not None]
+    evidence = []
+    if "config_schema_version" in config:
+        evidence.append("config_schema_version marker")
+    if present_fields:
+        evidence.append(f"strategy fields {present_fields}")
+    plan = config.get("entry_plan_policy")
+    fixed_pct = isinstance(plan, str) and "fixed_pct" in plan
+    if fixed_pct:
+        evidence.append("fixed_pct entry-plan policy")
+    if bollinger_gate_symbols:
+        evidence.append(
+            f"Bollinger+ADX gates on {bollinger_gate_symbols}")
+    mismatches = []
+    identity_complete = len(present_fields) == len(_STRATEGY_FIELDS)
+    strategy = config.get("strategy")
+    if evidence and not identity_complete:
+        missing = [f for f in _STRATEGY_FIELDS if f not in config]
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_unidentified",
+            "stored": present_fields, "replayed": None,
+            "detail": "trace carries new-era evidence ("
+                      + "; ".join(evidence)
+                      + f") but its strategy identity is incomplete "
+                        f"(missing {missing}); a new-era trace that "
+                        "lost its strategy identity must not be read "
+                        "as legacy EMA",
+        })
+    if identity_complete and bollinger_gate_symbols \
+            and strategy != "bollinger_adx":
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_contradiction",
+            "stored": strategy, "replayed": "bollinger_adx",
+            "detail": f"Bollinger+ADX gates recorded on "
+                      f"{bollinger_gate_symbols} but config strategy "
+                      f"is {strategy!r}; the gates prove the cycle "
+                      "ran bollinger_adx",
+        })
+    if ema_gate_symbols and strategy == "bollinger_adx":
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_contradiction",
+            "stored": strategy, "replayed": "ema",
+            "detail": f"ema_signal gate recorded on "
+                      f"{ema_gate_symbols} but config strategy is "
+                      "'bollinger_adx'; the runtime records exactly "
+                      "one strategy's signal gate",
+        })
+    if fixed_pct and identity_complete and strategy != "bollinger_adx":
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_contradiction",
+            "stored": strategy, "replayed": "bollinger_adx",
+            "detail": "entry_plan_policy carries fixed_pct, which "
+                      "exists only for Lengan C (bollinger_adx), but "
+                      f"config strategy is {strategy!r}; a fixed_pct "
+                      "plan under a non-Bollinger identity is "
+                      "contradictory",
+        })
+    return mismatches
+
+
+# ---------------------------------------------------------------------------
 # F-01: replay the actual pipeline from the stored raw snapshot
 # ---------------------------------------------------------------------------
 
@@ -1668,12 +1984,51 @@ def _policy_from_config(config: dict):
         "min_listing_age_days", "min_data_points", "fast_ema", "slow_ema",
         "max_candle_age_intervals", "max_ticker_age_ms",
     }
+    # Strategy fields are optional ONLY in a legacy config (no
+    # config_schema_version marker AND no strategy field at all):
+    # traces written before the Bollinger+ADX strategy existed carry
+    # none of them, and are EMA by construction — the only strategy
+    # that existed then. Defaulting them (instead of failing) keeps
+    # those traces replayable; a config that carries them is still
+    # compared exactly by compare_decisions and by
+    # verify_trace_integrity against an expected configuration. A
+    # config WITH the marker (schema version 2, audit C-05) must
+    # carry every strategy field: a new-schema trace that lost them
+    # is corrupt or tampered, and defaulting it to EMA would silently
+    # rewrite its strategy — fail closed instead. The same holds for
+    # a config carrying SOME strategy fields without the marker
+    # (reaudit C-05): partial identity is identity loss, never
+    # legacy, so the missing fields are not defaulted either. An
+    # unknown marker value is likewise rejected: this code cannot
+    # faithfully replay a schema it does not understand. Era
+    # evidence outside the config (Bollinger gates, fixed_pct plan
+    # string) is checked at trace level by check_strategy_era().
+    strategy_defaults = dict(_STRATEGY_DEFAULTS)
     if not isinstance(config, dict):
         raise ValueError("trace config must be a dict")
     missing = sorted(fields - set(config))
     if missing:
         raise ValueError(f"trace config is missing fields: {', '.join(missing)}")
+    if "config_schema_version" in config:
+        marker = config["config_schema_version"]
+        if (isinstance(marker, bool) or not isinstance(marker, int)
+                or marker != CONFIG_SCHEMA_VERSION):
+            raise ValueError(
+                f"unsupported config_schema_version {marker!r}; "
+                f"this code replays schema version "
+                f"{CONFIG_SCHEMA_VERSION} or legacy configs without "
+                f"the marker")
+    if "config_schema_version" in config or any(
+            f in config for f in strategy_defaults):
+        missing_strategy = sorted(set(strategy_defaults) - set(config))
+        if missing_strategy:
+            raise ValueError(
+                "trace config carries strategy-era evidence (schema "
+                "marker or partial strategy fields) but is missing "
+                f"strategy fields: {', '.join(missing_strategy)}")
     kwargs = {key: config[key] for key in fields}
+    for key, default in strategy_defaults.items():
+        kwargs[key] = config.get(key, default)
     return RuntimePolicy(entry_plan_policy=None, **kwargs)
 
 
@@ -1682,10 +2037,12 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
     """Re-run the ACTUAL pipeline from a stored raw snapshot (F-01).
 
     Runs ``build_candidates``, the candle stage, ``rank_candidates``
-    and ``trend_signal_detail`` — the same functions the runtime ran —
-    over the raw instrument / ticker / candle rows, with no client and
-    no state. Returns {"trace": DecisionTrace | None,
-    "not_reproducible": [...], "checked": {"symbols": n}}.
+    and the configured signal detail function (``trend_signal_detail``
+    for EMA, ``bollinger_adx_signal_detail`` for Bollinger+ADX) — the
+    same functions the runtime ran — over the raw instrument / ticker
+    / candle rows, with no client and no state. Returns {"trace":
+    DecisionTrace | None, "not_reproducible": [...], "checked":
+    {"symbols": n}}.
 
     Anything the replay cannot run is reported in
     "not_reproducible" instead of being silently skipped: a missing
@@ -1695,13 +2052,16 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
     stored gate values against stored thresholds; this function
     recomputes the gates themselves from the raw rows.
     """
-    from .allowlist import ALLOWLIST_VERSION
+    from .allowlist import ALLOWLIST_VERSION, LENGAN_C_PAIRS
     from .runtime import ReadOnlyRuntime
     from .scanner import (
         build_candidates, candle_range_volatility, rank_candidates,
-        valid_traded_candle_count,
+        signal_candle_traded, valid_traded_candle_count,
     )
-    from .strategy import Signal, closed_candles, trend_signal_detail
+    from .strategy import (
+        Signal, bollinger_adx_signal_detail, closed_candles,
+        trend_signal_detail,
+    )
 
     not_reproducible: list[str] = []
     try:
@@ -1840,6 +2200,18 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
                      f"{policy.min_data_points}")])
             if not points_ok:
                 continue
+            if policy.strategy == "bollinger_adx":
+                # C-07 mirror of the runtime validation gate.
+                traded = signal_candle_traded(fetched)
+                merge_gates(symbol, [GateResult(
+                    "signal_candle_traded", traded, traded, None,
+                    COMPARISON_BOOL,
+                    "" if traded
+                    else "signal candle has no traded volume "
+                         "(latest closed candle is not a valid "
+                         "traded candle)")])
+                if not traded:
+                    continue
             volatility, volatility_points = candle_range_volatility(
                 fetched, window=24)
             vol_ok = volatility_points >= 1
@@ -1849,6 +2221,18 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
                 "" if vol_ok else "no volatility observations")])
             if not vol_ok:
                 continue
+            if policy.strategy == "bollinger_adx":
+                # Reaudit-3 mirror of the runtime frozen-pair gate.
+                in_pair = candidate.inst_id in LENGAN_C_PAIRS
+                merge_gates(symbol, [GateResult(
+                    "lengan_c_pair", in_pair, in_pair, None,
+                    COMPARISON_BOOL,
+                    "" if in_pair
+                    else "outside the frozen Lengan C pair "
+                         "(BTC-USDT, ETH-USDT); preregistration "
+                         "2026-12-08")])
+                if not in_pair:
+                    continue
             candles_by_id[candidate.inst_id] = fetched
             enriched.append(type(candidate)(
                 candidate.inst_id, candidate.quote_volume,
@@ -1879,23 +2263,42 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
         if record["instrument"] in ranked_ids:
             symbol.stage = "ranked"
 
-    # Signal stage: the actual trend_signal_detail.
+    # Signal stage: the actual signal detail function for the
+    # configured strategy — the same dispatch the runtime uses.
     for candidate in ranked:
         try:
             fetched = candles_by_id[candidate.inst_id]
-            detail = trend_signal_detail(
-                fetched, policy.fast_ema, policy.slow_ema)
-            signal = Signal(detail.action, detail.reason, detail.candle_ts)
-            symbol = trace_symbol(candidate.inst_id)
-            merge_gates(symbol, [GateResult(
-                "ema_signal", None,
-                {"action": detail.action, "reason": detail.reason,
-                 "fast_last": detail.ema_fast_last,
-                 "slow_last": detail.ema_slow_last,
-                 "fast_prev": detail.ema_fast_prev,
-                 "slow_prev": detail.ema_slow_prev,
-                 "candle_ts": detail.candle_ts},
-                None, COMPARISON_INFO, detail.reason)])
+            if policy.strategy == "bollinger_adx":
+                detail = bollinger_adx_signal_detail(
+                    fetched, policy.bb_period, policy.bb_std_mult,
+                    policy.adx_period, policy.adx_threshold)
+                signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                symbol = trace_symbol(candidate.inst_id)
+                merge_gates(symbol, [GateResult(
+                    "bollinger_adx_signal", None,
+                    {"action": detail.action, "reason": detail.reason,
+                     "sma30_last": detail.sma30_last,
+                     "bb_upper_last": detail.bb_upper_last,
+                     "close_last": detail.close_last,
+                     "adx_last": detail.adx_last,
+                     "plus_di_last": detail.plus_di_last,
+                     "minus_di_last": detail.minus_di_last,
+                     "candle_ts": detail.candle_ts},
+                    None, COMPARISON_INFO, detail.reason)])
+            else:
+                detail = trend_signal_detail(
+                    fetched, policy.fast_ema, policy.slow_ema)
+                signal = Signal(detail.action, detail.reason, detail.candle_ts)
+                symbol = trace_symbol(candidate.inst_id)
+                merge_gates(symbol, [GateResult(
+                    "ema_signal", None,
+                    {"action": detail.action, "reason": detail.reason,
+                     "fast_last": detail.ema_fast_last,
+                     "slow_last": detail.ema_slow_last,
+                     "fast_prev": detail.ema_fast_prev,
+                     "slow_prev": detail.ema_slow_prev,
+                     "candle_ts": detail.candle_ts},
+                    None, COMPARISON_INFO, detail.reason)])
             if signal.candle_ts <= 0:
                 merge_gates(symbol, [GateResult(
                     "signal_computed", False, False, None, COMPARISON_BOOL,
@@ -1951,7 +2354,7 @@ def compare_decisions(trace: DecisionTrace, replayed: DecisionTrace) -> dict:
 
     Compares the full symbol set, the volume ranks, every gate
     (presence, outcome, value, threshold, comparison, reason), the
-    EMA detail behind each signal, the final decisions, the candle
+    signal detail behind each signal, the final decisions, the candle
     hashes, and the provenance (source SHA, configuration, allowlist).
     Returns {"mismatches": [...], "checked": n}. Each mismatch names
     the symbol, the kind, both values, and the cause — a replay that
@@ -2046,15 +2449,40 @@ def compare_decisions(trace: DecisionTrace, replayed: DecisionTrace) -> dict:
     # from provenance: verify_trace_integrity compares it as a string
     # against an expected configuration when one is supplied (R-03),
     # and reports the configuration UNBOUND when none is. Every other
-    # config field must match exactly.
-    compared_config = {
+    # config field must match exactly. Strategy fields defaulted by
+    # _policy_from_config (traces predating the Bollinger+ADX strategy
+    # carry none, and are EMA by construction) are normalised on both
+    # sides first, so an old trace does not mismatch its own replay
+    # merely for lacking fields that did not exist when it was written.
+    strategy_defaults = {
+        "strategy": "ema",
+        "bb_period": 30,
+        "bb_std_mult": 2.5,
+        "adx_period": 14,
+        "adx_threshold": 25.0,
+    }
+
+    def _with_strategy_defaults(config: dict) -> dict:
+        merged = dict(config)
+        for key, default in strategy_defaults.items():
+            merged.setdefault(key, default)
+        return merged
+
+    compared_config = _with_strategy_defaults({
         key: value for key, value in trace.config.items()
         if key != "entry_plan_policy"
-    }
-    replayed_config = {
+    })
+    replayed_config = _with_strategy_defaults({
         key: value for key, value in replayed.config.items()
         if key != "entry_plan_policy"
-    }
+    })
+    # C-05: a legacy stored config has no schema marker; the replay
+    # always writes the current one. The marker's ABSENCE in a legacy
+    # trace is not a decision difference, so it is normalised away
+    # only then — a stored marker is compared exactly.
+    if "config_schema_version" not in trace.config:
+        compared_config.pop("config_schema_version", None)
+        replayed_config.pop("config_schema_version", None)
     if compared_config != replayed_config:
         differing = sorted(
             key for key in set(compared_config) | set(replayed_config)
@@ -2288,6 +2716,12 @@ def verify_trace_integrity(trace, *, expected_source_sha=None,
     # BOUND/UNBOUND when this check failed (P2, audit F-10).
     feed_mismatches = check_feed_completeness(trace)
     mismatches.extend(feed_mismatches)
+
+    # C-05 (reaudit): strategy-era evidence beyond the in-config
+    # marker. A new-era trace that lost its strategy identity
+    # (marker and strategy fields deleted together) must fail closed
+    # here, before any replay can read it as legacy EMA.
+    mismatches.extend(check_strategy_era(trace))
 
     # PR #34: feed binding is a separate claim from signal
     # reproduction, parallel to config provenance (R-03) and SHA
