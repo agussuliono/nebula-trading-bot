@@ -2466,6 +2466,14 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
     reproduce from a partial, unbound feed reads reproducible=True
     with feed_status FEED_COMPLETE_UNBOUND and evidence_grade False —
     and that is the honest reading, not a pass.
+
+    PR #35 (trace-missing label): when no trace is stored at all,
+    the feed claim is FEED_COMPLETE_TRACE_MISSING, not UNBOUND —
+    UNBOUND now only means "a trace exists but its feed is not bound
+    to an expected feed". A missing/corrupt trace is distinguished
+    from a stored trace whose feed record is missing: the latter
+    goes through verify_trace_integrity and reads
+    FEED_COMPLETE_MISMATCH. Both paths stay non-evidence-grade.
     """
     trace_corrupt = False
     try:
@@ -2487,7 +2495,10 @@ def cycle_completion_status(state, cycle_id: str) -> dict:
         reproducible = False
         reproducibility_status = (
             "trace_corrupt" if trace_corrupt else "trace_missing")
-        feed_status = "FEED_COMPLETE_UNBOUND"
+        # PR #35: no trace at all is not an unbound feed — it is a
+        # missing trace. UNBOUND is reserved for a stored trace
+        # whose feed is not bound to an expected feed.
+        feed_status = "FEED_COMPLETE_TRACE_MISSING"
         evidence_grade = False
     else:
         verdict = verify_trace_integrity(trace)
