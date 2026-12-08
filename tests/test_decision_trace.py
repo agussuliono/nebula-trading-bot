@@ -688,6 +688,8 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
     assert cycle_completion_status(state2, "any-cycle")["complete"] is False
 
     # Legacy event without a trace: incomplete, not a success.
+    # PR #35: a missing trace reads FEED_COMPLETE_TRACE_MISSING —
+    # UNBOUND is reserved for a stored trace with an unbound feed.
     (tmp_path / "c").mkdir()
     state3 = StateStore(str(tmp_path / "c" / "legacy.sqlite3"))
     state3.record_event("runtime_cycle_completed", None, {
@@ -698,7 +700,8 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
         "trace_corrupt": False, "event_recorded": True,
         "evidence_valid": False, "complete": False,
         "reproducible": False, "reproducibility_status": "trace_missing",
-        "feed_status": "FEED_COMPLETE_UNBOUND", "evidence_grade": False,
+        "feed_status": "FEED_COMPLETE_TRACE_MISSING",
+        "evidence_grade": False,
     }
 
     # Trace without its event: incomplete, not a success.
@@ -717,6 +720,71 @@ def test_cycle_completion_status_agrees_on_all_readers(tmp_path, monkeypatch):
     assert status4["trace_recorded"] is True
     assert status4["event_recorded"] is False
     assert status4["complete"] is False
+
+
+def test_cycle_completion_status_trace_missing_label(tmp_path, monkeypatch):
+    # PR #35: a cycle with no stored trace at all reads
+    # FEED_COMPLETE_TRACE_MISSING, never UNBOUND — UNBOUND is
+    # reserved for a stored trace whose feed is not bound to an
+    # expected feed. Both states are non-evidence-grade, but they
+    # must not be confused in the report.
+    (tmp_path / "a").mkdir()
+    state = StateStore(str(tmp_path / "a" / "empty.sqlite3"))
+    status = cycle_completion_status(state, "never-ran")
+    assert status == {
+        "cycle_id": "never-ran", "trace_recorded": False,
+        "trace_corrupt": False, "event_recorded": False,
+        "evidence_valid": False, "complete": False,
+        "reproducible": False, "reproducibility_status": "trace_missing",
+        "feed_status": "FEED_COMPLETE_TRACE_MISSING",
+        "evidence_grade": False,
+    }
+
+    # Corrupt stored trace: get_decision_trace raises ValueError —
+    # the same new label, with trace_corrupt set and
+    # reproducibility_status trace_corrupt (the missing/corrupt
+    # distinction already lives in those fields, not in feed_status).
+    (tmp_path / "b").mkdir()
+    runtime, state2 = _runtime(tmp_path / "b", UniverseClient())
+    result = runtime.run_once()
+    cycle_id = result["decision_trace"]["cycle_id"]
+
+    def _corrupt(cycle):
+        raise ValueError("corrupt stored JSON")
+
+    monkeypatch.setattr(state2, "get_decision_trace", _corrupt)
+    status2 = cycle_completion_status(state2, cycle_id)
+    assert status2["feed_status"] == "FEED_COMPLETE_TRACE_MISSING"
+    assert status2["trace_recorded"] is False
+    assert status2["trace_corrupt"] is True
+    assert status2["reproducibility_status"] == "trace_corrupt"
+    assert status2["reproducible"] is False
+    assert status2["evidence_grade"] is False
+    assert status2["complete"] is False
+
+
+def test_cycle_completion_status_missing_feed_record_is_mismatch(tmp_path):
+    # PR #35 (unchanged behaviour, locked in): a stored trace whose
+    # feed_completeness record is missing still goes through
+    # verify_trace_integrity and reads FEED_COMPLETE_MISMATCH — it
+    # must not collapse into the new TRACE_MISSING label, which is
+    # reserved for "no trace at all".
+    runtime, state = _runtime(tmp_path, UniverseClient())
+    result = runtime.run_once()
+    cycle_id = result["decision_trace"]["cycle_id"]
+    import sqlite3
+
+    raw = sqlite3.connect(str(tmp_path / "trace.sqlite3"))
+    raw.execute("UPDATE decision_traces SET feed_completeness_json='{}' "
+                "WHERE cycle_id=?", (cycle_id,))
+    raw.commit()
+    raw.close()
+    status = cycle_completion_status(state, cycle_id)
+    assert status["trace_recorded"] is True
+    assert status["feed_status"] == "FEED_COMPLETE_MISMATCH"
+    assert status["reproducible"] is False
+    assert status["reproducibility_status"] == "NOT_REPRODUCIBLE"
+    assert status["evidence_grade"] is False
 
 
 # ---------------------------------------------------------------------------
