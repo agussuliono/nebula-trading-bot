@@ -2190,6 +2190,15 @@ def test_expected_feed_structural_binding_tolerates_price_moves(tmp_path):
                                      **base_kwargs)
     assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
 
+    # Historical trace with the legacy order-sensitive instruments
+    # hash stays internally verifiable (auditor P1, PR #40).
+    legacy = DecisionTrace.from_dict(trace.to_dict())
+    legacy.feed_completeness = _rehashed(dict(
+        trace.feed_completeness,
+        instruments_sha256=_snapshot_hash(trace.raw_instruments)))
+    verdict = verify_trace_integrity(legacy, **base_kwargs)
+    assert "feed_completeness_mismatch" not in _verdict_kinds(verdict)
+
     for mutated in (moved[1:],
                     [dict(r, extraField="x") for r in moved],
                     [dict(r, last=1.5) for r in moved]):

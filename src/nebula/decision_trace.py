@@ -887,7 +887,13 @@ def check_feed_completeness(trace: "DecisionTrace") -> list[dict]:
             "detail": "stored raw ticker count differs from the "
                       "feed-completeness record",
         })
-    if _instruments_hash(trace.raw_instruments) != record["instruments_sha256"]:
+    # Legacy records hashed instruments order-sensitively; internal
+    # self-consistency accepts that hash so historical traces stay
+    # verifiable. Cross-fetch identity binding above stays strict:
+    # only the order-insensitive hash can bind an expected feed.
+    if _instruments_hash(trace.raw_instruments) != record["instruments_sha256"] \
+            and _snapshot_hash(trace.raw_instruments) \
+            != record["instruments_sha256"]:
         mismatches.append({
             "instrument": None, "kind": "feed_completeness_mismatch",
             "stored": _instruments_hash(trace.raw_instruments),
