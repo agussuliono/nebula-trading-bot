@@ -18,8 +18,9 @@ from .allowlist import (
 from .decision_trace import (
     COMPARISON_BOOL, COMPARISON_GTE, COMPARISON_INFO, COMPARISON_LTE,
     COMPARISON_RANGE, DecisionTrace, GateResult, SymbolTrace,
-    allowlist_sha256, build_snapshot_manifest, candles_sha256,
-    finalize_symbol, is_valid_source_sha, new_cycle_id, policy_config,
+    allowlist_sha256, build_feed_completeness, build_snapshot_manifest,
+    candles_sha256, finalize_symbol, is_valid_source_sha, new_cycle_id,
+    policy_config,
 )
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
@@ -172,7 +173,14 @@ class ReadOnlyRuntime:
         now_ms = int(now.timestamp() * 1000)
         try:
             instruments = self.client.get_instruments()
+            # PR #34 round 2 (M01-34-06): stamp when each response was
+            # actually received, not just when the cycle started. The
+            # two receipts must be one coherent snapshot; the spread
+            # is bounded by MAX_FEED_RECEIPT_SPREAD_MS in the feed
+            # record itself.
+            instruments_received_at_ms = int(self._now().timestamp() * 1000)
             tickers = self.client.get_tickers()
+            tickers_received_at_ms = int(self._now().timestamp() * 1000)
         except Exception as exc:
             self.state.record_event("runtime_market_data_error", None,
                                     {"stage": "universe", "error_type": type(exc).__name__})
@@ -457,6 +465,18 @@ class ReadOnlyRuntime:
             # time, from the same rows and symbols the trace stores.
             snapshot_manifest=build_snapshot_manifest(
                 raw_instruments, raw_tickers, ordered_symbols),
+            # PR #34: pin the feed-completeness record at build time,
+            # from the raw feed AS RECEIVED, before any filtering.
+            # It declares the full universe the runtime actually
+            # received, so a trace truncated after the build — or
+            # reconstructed from a partial feed without an
+            # independently captured expected feed — cannot pass as
+            # evidence-grade.
+            feed_completeness=build_feed_completeness(
+                raw_instruments, raw_tickers,
+                cycle_started_at_ms=now_ms,
+                instruments_received_at_ms=instruments_received_at_ms,
+                tickers_received_at_ms=tickers_received_at_ms),
             # F-06: mark, never guess. A trace whose source SHA is not
             # a valid commit SHA is stored as not-evidence and must
             # never be presented as proof of a cycle.

@@ -279,6 +279,7 @@ class StateStore:
                 raw_instruments_json TEXT,
                 raw_tickers_json TEXT,
                 snapshot_manifest_json TEXT,
+                feed_completeness_json TEXT,
                 evidence_status TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )""")
@@ -295,6 +296,8 @@ class StateStore:
                 db.execute("ALTER TABLE decision_traces ADD COLUMN raw_tickers_json TEXT")
             if "snapshot_manifest_json" not in trace_columns:
                 db.execute("ALTER TABLE decision_traces ADD COLUMN snapshot_manifest_json TEXT")
+            if "feed_completeness_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN feed_completeness_json TEXT")
             if "evidence_status" not in trace_columns:
                 db.execute("ALTER TABLE decision_traces ADD COLUMN evidence_status TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS decision_trace_symbols (
@@ -1266,14 +1269,16 @@ class StateStore:
                 """INSERT INTO decision_traces(
                     cycle_id,candle_ts,bar,source_sha,now_ms,config_json,
                     allowlist_version,allowlist_sha256,raw_instruments_json,
-                    raw_tickers_json,snapshot_manifest_json,evidence_status)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    raw_tickers_json,snapshot_manifest_json,feed_completeness_json,
+                    evidence_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (parsed.cycle_id, parsed.candle_ts, parsed.bar, parsed.source_sha,
                  parsed.now_ms, json.dumps(parsed.config, sort_keys=True),
                  parsed.allowlist_version, parsed.allowlist_sha256,
                  json.dumps(parsed.raw_instruments, sort_keys=True),
                  json.dumps(parsed.raw_tickers, sort_keys=True),
                  json.dumps(parsed.snapshot_manifest, sort_keys=True),
+                 json.dumps(parsed.feed_completeness, sort_keys=True),
                  parsed.evidence_status),
             )
             for symbol in parsed.symbols:
@@ -1358,6 +1363,13 @@ class StateStore:
                 # a manifest that was silently rebuilt from the rows.
                 snapshot_manifest=json.loads(header["snapshot_manifest_json"])
                 if header["snapshot_manifest_json"] is not None else {},
+                # PR #34: the feed-completeness record is stored as
+                # written at cycle time. A legacy row (column NULL)
+                # reads back with no record, so verify flags it
+                # incomplete — never as a record silently rebuilt
+                # from the rows.
+                feed_completeness=json.loads(header["feed_completeness_json"])
+                if header["feed_completeness_json"] is not None else {},
                 evidence_status=str(header["evidence_status"])
                 if header["evidence_status"] is not None else "",
             )
