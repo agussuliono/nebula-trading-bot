@@ -826,3 +826,220 @@ def test_all_blocked_bollinger_trace_without_era_artifacts_residual(tmp_path):
     verdict = verify_trace_integrity(stripped, expected_source_sha=SOURCE_SHA)
     assert _era_kinds(verdict) == []
     assert verdict["status"] == "REPRODUCIBLE"
+
+
+# ---------------------------------------------------------------------------
+# Reaudit-3 — three merge-HOLD reasons from the delta re-audit
+# ---------------------------------------------------------------------------
+
+def test_fixed_pct_contradicts_complete_ema_identity(tmp_path):
+    # The reaudit-3 false pass: marker present, complete strategy
+    # identity, strategy="ema", but the entry-plan policy string
+    # carries fixed_pct (which exists only for Lengan C) and no
+    # Bollinger gate is recorded. fixed_pct was era evidence only
+    # against INCOMPLETE identity, so this trace replayed as EMA.
+    runtime, state = _runtime(tmp_path, _FakeClient(), strategy="ema")
+    trace = _stored_trace(state, runtime.run_once())
+    assert trace.config["config_schema_version"] == 2
+    assert trace.config["strategy"] == "ema"
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.config["entry_plan_policy"] = str(_fixed_pct_policy())
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_contradiction" in _era_kinds(verdict)
+    detail = next(m["detail"] for m in verdict["mismatches"]
+                  if m["kind"] == "strategy_era_contradiction")
+    assert "fixed_pct" in detail
+
+
+def test_fixed_pct_contradicts_unknown_strategy_identity(tmp_path):
+    runtime, state = _runtime(tmp_path, _FakeClient(), strategy="ema")
+    trace = _stored_trace(state, runtime.run_once())
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.config["strategy"] = "bogus"
+    tampered.config["entry_plan_policy"] = str(_fixed_pct_policy())
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_contradiction" in _era_kinds(verdict)
+
+
+def test_fixed_pct_with_complete_bollinger_identity_reproducible(tmp_path):
+    # The legitimate combination must keep reproducing: fixed_pct is
+    # the Lengan C plan mode.
+    runtime, state = _runtime(tmp_path, _FakeClient())
+    trace = _stored_trace(state, runtime.run_once())
+    assert trace.config["strategy"] == "bollinger_adx"
+    with_plan = DecisionTrace.from_dict(trace.to_dict())
+    with_plan.config["entry_plan_policy"] = str(_fixed_pct_policy())
+    verdict = verify_trace_integrity(with_plan, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["mismatches"] == []
+
+
+def _pair_client():
+    # SOL carries the exact buy series BTC does: every scanner and
+    # signal filter passes, so only the preregistered pair scope can
+    # keep it out of ranking/signal/plan under Lengan C.
+    client = _FakeClient()
+    client.series = {
+        "BTC-USDT": _buy_closes(),
+        "ETH-USDT": _hold_closes(),
+        "SOL-USDT": _buy_closes(),
+    }
+    return client
+
+
+def test_runtime_bollinger_rejects_symbol_outside_frozen_pair(tmp_path):
+    runtime, state = _runtime(tmp_path, _pair_client())
+    result = runtime.run_once()
+    by_symbol = {s["instrument"]: s for s in result["signals"]}
+    assert "SOL-USDT" not in by_symbol
+    assert by_symbol["BTC-USDT"]["signal"] == "buy"
+    assert result["eligible_count"] == 2
+    assert [r["instrument"] for r in result["lengan_c_pair_rejected"]] == [
+        "SOL-USDT"]
+    trace = _stored_trace(state, result)
+    sol = trace.symbol("SOL-USDT")
+    gate = sol.gate("lengan_c_pair")
+    assert gate is not None and gate.passed is False
+    assert gate.value is False
+    assert "BTC-USDT" in gate.reason and "ETH-USDT" in gate.reason
+    assert sol.stage == "analysis"
+    assert sol.decision == "blocked"
+    assert sol.gate("bollinger_adx_signal") is None
+    assert sol.gate("volatility") is None
+    for inst_id in ("BTC-USDT", "ETH-USDT"):
+        assert trace.symbol(inst_id).gate("lengan_c_pair").passed is True
+    verdict = verify_trace_integrity(trace, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["mismatches"] == []
+    replayed = replay_pipeline(
+        instruments=trace.raw_instruments, tickers=trace.raw_tickers,
+        candles=trace.raw_candles, policy=trace.config,
+        now_ms=trace.now_ms, source_sha=trace.source_sha)
+    assert replayed["not_reproducible"] == []
+    assert compare_decisions(trace, replayed["trace"])["mismatches"] == []
+
+
+def test_runtime_ema_pair_scope_unchanged(tmp_path):
+    # EMA keeps the full allowlist universe: SOL ranks and signals
+    # exactly as before, and no pair gate is recorded.
+    runtime, state = _runtime(tmp_path, _pair_client(), strategy="ema")
+    result = runtime.run_once()
+    by_symbol = {s["instrument"]: s for s in result["signals"]}
+    assert "SOL-USDT" in by_symbol
+    assert result["eligible_count"] == 3
+    assert result["lengan_c_pair_rejected"] == []
+    trace = _stored_trace(state, result)
+    sol = trace.symbol("SOL-USDT")
+    assert sol.gate("lengan_c_pair") is None
+    assert sol.gate("ema_signal") is not None
+    assert sol.stage == "ranked"
+    verdict = verify_trace_integrity(trace, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["mismatches"] == []
+
+
+def test_lengan_c_pair_gate_tamper_detected(tmp_path):
+    runtime, state = _runtime(tmp_path, _pair_client())
+    trace = _stored_trace(state, runtime.run_once())
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    sol = tampered.symbol("SOL-USDT")
+    sol.gates = [
+        GateResult("lengan_c_pair", True, True, None, "bool", "")
+        if g.gate == "lengan_c_pair" else g
+        for g in sol.gates
+    ]
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert any(m.get("gate") == "lengan_c_pair"
+               for m in verdict["mismatches"])
+
+
+def test_lengan_c_pair_gate_completeness(tmp_path):
+    runtime, state = _runtime(tmp_path, _pair_client())
+    trace = _stored_trace(state, runtime.run_once())
+    stripped = DecisionTrace.from_dict(trace.to_dict())
+    sol = stripped.symbol("SOL-USDT")
+    sol.gates = [g for g in sol.gates if g.gate != "lengan_c_pair"]
+    mismatches = check_gate_completeness(stripped)
+    assert any(m["kind"] == "missing_required_gate"
+               and m["gate"] == "lengan_c_pair"
+               for m in mismatches)
+    # The gate must never appear on an EMA trace.
+    runtime, state = _runtime(tmp_path, _pair_client(), name="ema.sqlite3",
+                              strategy="ema")
+    ema_trace = _stored_trace(state, runtime.run_once())
+    ema_trace.symbol("SOL-USDT").gates.append(GateResult(
+        "lengan_c_pair", True, True, None, "bool", ""))
+    mismatches = check_gate_completeness(ema_trace)
+    assert any(m["kind"] == "unexpected_gate"
+               and m["gate"] == "lengan_c_pair"
+               for m in mismatches)
+
+
+def test_lengan_c_pair_gate_is_era_evidence(tmp_path):
+    # The pair gate is recorded only by the Bollinger+ADX runtime,
+    # so it proves era like the other Bollinger-only gates: identity
+    # stripped and the other era gates removed, the pair gate alone
+    # must still fail closed instead of reading as legacy EMA.
+    runtime, state = _runtime(tmp_path, _pair_client())
+    trace = _stored_trace(state, runtime.run_once())
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    for key in _STRATEGY_IDENTITY_KEYS:
+        tampered.config.pop(key, None)
+    for symbol in tampered.symbols:
+        symbol.gates = [g for g in symbol.gates
+                        if g.gate not in ("bollinger_adx_signal",
+                                          "signal_candle_traded")]
+    assert tampered.symbol("SOL-USDT").gate("lengan_c_pair") is not None
+    verdict = verify_trace_integrity(tampered, expected_source_sha=SOURCE_SHA)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "strategy_era_unidentified" in _era_kinds(verdict)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("bb_period", 20),
+    ("bb_std_mult", 2.0),
+    ("adx_period", 10),
+    ("adx_threshold", 20.0),
+])
+def test_runtime_policy_bollinger_frozen_parameters(field, value):
+    # Preregistration freezes BB(30, 2.5) and ADX(14) > 25; a policy
+    # claiming bollinger_adx with other parameters would run a
+    # different experiment than the one registered (and _adx_di
+    # seeds ADX from 14 DX values regardless of adx_period).
+    with pytest.raises(ValueError, match=field):
+        RuntimePolicy(strategy="bollinger_adx", bar="4H",
+                      **{field: value})
+
+
+def test_runtime_policy_bollinger_frozen_values_accepted():
+    policy = RuntimePolicy(strategy="bollinger_adx", bar="4H",
+                           bb_period=30, bb_std_mult=2.5,
+                           adx_period=14, adx_threshold=25.0)
+    assert policy.strategy == "bollinger_adx"
+    # An int threshold equal to the frozen value is the same value.
+    assert RuntimePolicy(strategy="bollinger_adx", bar="4H",
+                         adx_threshold=25).adx_threshold == 25
+
+
+def test_runtime_policy_ema_strategy_fields_unlocked():
+    # The frozen-parameter lock is Lengan C scope only: EMA never
+    # reads these fields and its construction must not change.
+    policy = RuntimePolicy(strategy="ema", bb_period=20, bb_std_mult=2.0,
+                           adx_period=10, adx_threshold=20.0)
+    assert policy.strategy == "ema"
+    assert RuntimePolicy().bb_period == 30
+
+
+@pytest.mark.parametrize("field,value", [
+    ("bb_period", 20),
+    ("adx_period", 10),
+])
+def test_policy_from_config_bollinger_nonfrozen_parameter_rejected(
+        field, value):
+    config = policy_config(RuntimePolicy(strategy="bollinger_adx", bar="4H"))
+    config[field] = value
+    with pytest.raises(ValueError, match=field):
+        _policy_from_config(config)

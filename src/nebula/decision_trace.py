@@ -1058,7 +1058,8 @@ _STRATEGY_DEFAULTS = {
 #: Gates only the Bollinger+ADX runtime records. Their presence on
 #: any symbol proves the cycle ran the new strategy, whatever the
 #: config claims.
-_BOLLINGER_ERA_GATES = {"bollinger_adx_signal", "signal_candle_traded"}
+_BOLLINGER_ERA_GATES = {"bollinger_adx_signal", "signal_candle_traded",
+                        "lengan_c_pair"}
 
 
 def policy_config(policy) -> dict:
@@ -1194,6 +1195,7 @@ def verify_metrics(trace: DecisionTrace) -> dict:
     trace's strategy is ``bollinger_adx``: action, reason, candle
     timestamp, and all six indicator values are compared.
     """
+    from .allowlist import LENGAN_C_PAIRS
     from .scanner import (
         candle_range_volatility, signal_candle_traded,
         valid_traded_candle_count,
@@ -1228,6 +1230,13 @@ def verify_metrics(trace: DecisionTrace) -> dict:
         if age_gate is not None and instrument.get("listTime") not in (None, ""):
             recomputed = (trace.now_ms - int(instrument["listTime"])) // 86_400_000
             check(symbol.instrument, "listing_age", age_gate.value, recomputed)
+        # Reaudit-3: the frozen-pair claim is recomputed from the
+        # instrument id alone — a flipped pair verdict cannot hide
+        # behind the stored gate value.
+        pair_gate = symbol.gate("lengan_c_pair")
+        if pair_gate is not None:
+            check(symbol.instrument, "lengan_c_pair", pair_gate.value,
+                  symbol.instrument in LENGAN_C_PAIRS)
         # F-02: verify the candle snapshot hash before trusting any
         # metric derived from the candles.
         vol_available = symbol.gate("volatility_available")
@@ -1411,6 +1420,7 @@ _GATE_SCHEMA = {
     "data_points": {COMPARISON_GTE: ("number", "number")},
     "signal_candle_traded": {COMPARISON_BOOL: ("bool", None)},
     "volatility_available": {COMPARISON_GTE: ("int", "int")},
+    "lengan_c_pair": {COMPARISON_BOOL: ("bool", None)},
     "candle_stage_error": {COMPARISON_BOOL: ("bool", None)},
     "duplicate_candidate": {COMPARISON_BOOL: ("bool", None)},
     "candidate_well_formed": {COMPARISON_BOOL: ("bool", None)},
@@ -1592,6 +1602,18 @@ def _validate_gate_dependencies(symbol: SymbolTrace) -> list[dict]:
             and not _passed("volatility_available"):
         add("volatility", "volatility recorded without a passing "
                           "volatility_available gate")
+    # Reaudit-3: the frozen-pair gate is evaluated only after
+    # volatility_available passes, and a symbol it rejects is never
+    # enriched — so no rank gate may follow a failed pair gate.
+    if symbol.gate("lengan_c_pair") is not None \
+            and not _passed("volatility_available"):
+        add("lengan_c_pair", "lengan_c_pair recorded without a "
+                             "passing volatility_available gate")
+    pair = symbol.gate("lengan_c_pair")
+    if symbol.gate("volatility") is not None \
+            and pair is not None and pair.passed is not True:
+        add("volatility", "volatility recorded although the symbol "
+                          "is outside the frozen Lengan C pair")
     if symbol.gate("ema_signal") is not None \
             and not _passed("volatility"):
         add("ema_signal", "ema_signal recorded without a passing "
@@ -1632,7 +1654,8 @@ _UNIVERSE_GATES = _PREFILTER_GATES | {"volume_rank_analysis"}
 _ANALYSIS_GATES = _UNIVERSE_GATES | {
     "quote_volume", "spread", "listing_age", "candle_fetch",
     "closed_candles", "candle_fresh", "data_points",
-    "signal_candle_traded", "volatility_available", "candle_stage_error",
+    "signal_candle_traded", "volatility_available", "lengan_c_pair",
+    "candle_stage_error",
 }
 _RANKED_GATES = _ANALYSIS_GATES | {
     "duplicate_candidate", "candidate_well_formed", "volatility",
@@ -1735,6 +1758,28 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                         traded = symbol.gate("signal_candle_traded")
                         if traded is None or traded.passed is True:
                             required.add("volatility_available")
+                        # Reaudit-3: a Bollinger+ADX cycle that got
+                        # past volatility_available must record the
+                        # frozen-pair verdict; an EMA cycle never
+                        # records the gate, so its presence there is
+                        # foreign. (A pair gate without a passing
+                        # volatility_available is caught by the
+                        # dependency check.)
+                        vol_available = symbol.gate("volatility_available")
+                        if vol_available is not None \
+                                and vol_available.passed is True:
+                            if trace.config.get("strategy") == "bollinger_adx":
+                                required.add("lengan_c_pair")
+                            elif "lengan_c_pair" in present:
+                                mismatches.append({
+                                    "instrument": symbol.instrument,
+                                    "kind": "unexpected_gate",
+                                    "gate": "lengan_c_pair",
+                                    "stage": symbol.stage,
+                                    "detail": "lengan_c_pair is only "
+                                              "evaluated for the "
+                                              "bollinger_adx strategy",
+                                })
         if symbol.stage == "ranked":
             required |= {"duplicate_candidate", "candidate_well_formed",
                          "volatility"}
@@ -1827,15 +1872,19 @@ def check_strategy_era(trace: DecisionTrace) -> list[dict]:
       bollinger_adx);
     - a Bollinger+ADX-only gate (bollinger_adx_signal on ranked
       symbols, signal_candle_traded on symbols that passed
-      data_points) on any symbol.
+      data_points, lengan_c_pair on symbols that passed
+      volatility_available) on any symbol.
 
     When era evidence exists, the strategy identity must be complete
     (all five fields); otherwise the trace is NOT_REPRODUCIBLE with
     the cause named — never silently read as legacy EMA. Gates that
     contradict a complete config identity (Bollinger gates under an
     EMA config, an EMA signal gate under a Bollinger config) are
-    likewise mismatches. A trace with no era artifact at all is
-    legacy EMA and keeps its historical replay.
+    likewise mismatches, as is a fixed_pct plan string under a
+    complete non-Bollinger identity (reaudit-3: fixed_pct was era
+    evidence only against incomplete identity, so a complete EMA
+    identity carrying it replayed clean). A trace with no era
+    artifact at all is legacy EMA and keeps its historical replay.
 
     ``bar == "4H"`` is deliberately NOT era evidence: EMA on 4H is a
     legitimate configuration, and treating 4H as new-era would break
@@ -1861,7 +1910,8 @@ def check_strategy_era(trace: DecisionTrace) -> list[dict]:
     if present_fields:
         evidence.append(f"strategy fields {present_fields}")
     plan = config.get("entry_plan_policy")
-    if isinstance(plan, str) and "fixed_pct" in plan:
+    fixed_pct = isinstance(plan, str) and "fixed_pct" in plan
+    if fixed_pct:
         evidence.append("fixed_pct entry-plan policy")
     if bollinger_gate_symbols:
         evidence.append(
@@ -1899,6 +1949,16 @@ def check_strategy_era(trace: DecisionTrace) -> list[dict]:
                       f"{ema_gate_symbols} but config strategy is "
                       "'bollinger_adx'; the runtime records exactly "
                       "one strategy's signal gate",
+        })
+    if fixed_pct and identity_complete and strategy != "bollinger_adx":
+        mismatches.append({
+            "instrument": None, "kind": "strategy_era_contradiction",
+            "stored": strategy, "replayed": "bollinger_adx",
+            "detail": "entry_plan_policy carries fixed_pct, which "
+                      "exists only for Lengan C (bollinger_adx), but "
+                      f"config strategy is {strategy!r}; a fixed_pct "
+                      "plan under a non-Bollinger identity is "
+                      "contradictory",
         })
     return mismatches
 
@@ -1992,7 +2052,7 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
     stored gate values against stored thresholds; this function
     recomputes the gates themselves from the raw rows.
     """
-    from .allowlist import ALLOWLIST_VERSION
+    from .allowlist import ALLOWLIST_VERSION, LENGAN_C_PAIRS
     from .runtime import ReadOnlyRuntime
     from .scanner import (
         build_candidates, candle_range_volatility, rank_candidates,
@@ -2161,6 +2221,18 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
                 "" if vol_ok else "no volatility observations")])
             if not vol_ok:
                 continue
+            if policy.strategy == "bollinger_adx":
+                # Reaudit-3 mirror of the runtime frozen-pair gate.
+                in_pair = candidate.inst_id in LENGAN_C_PAIRS
+                merge_gates(symbol, [GateResult(
+                    "lengan_c_pair", in_pair, in_pair, None,
+                    COMPARISON_BOOL,
+                    "" if in_pair
+                    else "outside the frozen Lengan C pair "
+                         "(BTC-USDT, ETH-USDT); preregistration "
+                         "2026-12-08")])
+                if not in_pair:
+                    continue
             candles_by_id[candidate.inst_id] = fetched
             enriched.append(type(candidate)(
                 candidate.inst_id, candidate.quote_volume,

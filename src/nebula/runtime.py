@@ -11,7 +11,7 @@ import math
 import os
 
 from .allowlist import (
-    ALLOWLIST_VERSION,
+    ALLOWLIST_VERSION, LENGAN_C_PAIRS,
     AllowlistAuditError,
     record_allowlist_rejection,
 )
@@ -48,10 +48,13 @@ class RuntimePolicy:
     # selects the Bollinger(30, 2.5) + ADX(14)>25 + +DI>-DI entry
     # signal. Default stays "ema": every existing caller, test, and
     # stored trace keeps the EMA 20/50 behaviour. The signal functions
-    # are timeframe-agnostic; the frozen 4H rule is enforced in
-    # __post_init__ (audit C-04): bollinger_adx on any other bar is
+    # are timeframe-agnostic; the frozen scope is enforced in
+    # __post_init__ (audit C-04 + reaudit-3): bollinger_adx on any
+    # other bar, or with non-frozen indicator parameters, is
     # rejected, so no caller — CLI, preflight, or programmatic — can
-    # run it off the frozen timeframe.
+    # run it off the preregistration. The frozen pair scope
+    # (BTC-USDT/ETH-USDT, allowlist.LENGAN_C_PAIRS) is enforced as a
+    # recorded gate in the candle stage.
     strategy: str = "ema"
     bb_period: int = 30
     bb_std_mult: float = 2.5
@@ -94,6 +97,24 @@ class RuntimePolicy:
                 "bollinger_adx is frozen to 4H bars "
                 "(Lengan C preregistration 2026-12-08); "
                 f"bar must be '4H', got {self.bar!r}")
+        if self.strategy == "bollinger_adx":
+            # Reaudit-3: the indicator parameters are frozen too.
+            # _adx_di seeds ADX from 14 DX values regardless of
+            # adx_period, so a non-14 policy would silently run a
+            # different experiment than the one registered; the
+            # same holds for the Bollinger period/multiplier and
+            # the ADX threshold. EMA never reads these fields and
+            # is not locked.
+            frozen = (("bb_period", self.bb_period, 30),
+                      ("bb_std_mult", self.bb_std_mult, 2.5),
+                      ("adx_period", self.adx_period, 14),
+                      ("adx_threshold", self.adx_threshold, 25.0))
+            for field, value, expected in frozen:
+                if value != expected:
+                    raise ValueError(
+                        f"bollinger_adx {field} is frozen to "
+                        f"{expected!r} (Lengan C preregistration "
+                        f"2026-12-08); got {value!r}")
         numeric = (self.min_quote_volume, self.max_spread_pct,
                    self.min_volatility_pct, self.max_volatility_pct)
         if not all(math.isfinite(x) for x in numeric):
@@ -265,6 +286,7 @@ class ReadOnlyRuntime:
         candles_by_id = {}
         stale = []
         data_quality_rejected = []
+        pair_rejected = []
         errors = []
         interval = self.BAR_MS[self.policy.bar]
 
@@ -389,6 +411,28 @@ class ReadOnlyRuntime:
                         "required": self.policy.min_data_points,
                     })
                     continue
+                if self.policy.strategy == "bollinger_adx":
+                    # Reaudit-3: the preregistration freezes the
+                    # experiment to BTC-USDT/ETH-USDT. A symbol
+                    # outside the pair that passed every data gate
+                    # is rejected here — recorded as an explicit
+                    # gate, never enriched — so it cannot enter
+                    # ranking, signal, or plan. EMA keeps the full
+                    # allowlist universe (no gate, no rejection).
+                    in_pair = candidate.inst_id in LENGAN_C_PAIRS
+                    self._merge_gates(symbol, [GateResult(
+                        "lengan_c_pair", in_pair, in_pair, None,
+                        COMPARISON_BOOL,
+                        "" if in_pair
+                        else "outside the frozen Lengan C pair "
+                             "(BTC-USDT, ETH-USDT); preregistration "
+                             "2026-12-08")])
+                    if not in_pair:
+                        pair_rejected.append({
+                            "instrument": candidate.inst_id,
+                            "reason": "outside_frozen_lengan_c_pair",
+                        })
+                        continue
                 candles_by_id[candidate.inst_id] = candles
                 enriched.append(type(candidate)(candidate.inst_id, candidate.quote_volume,
                                                 candidate.spread_pct, volatility,
@@ -584,6 +628,7 @@ class ReadOnlyRuntime:
             "decision_trace": trace.summary(),
             "stale_instruments": stale,
             "data_quality_rejected": data_quality_rejected,
+            "lengan_c_pair_rejected": pair_rejected,
             "errors": errors,
             "position_lock_active": bool(lock),
             "risk_controls": breaker_status,
