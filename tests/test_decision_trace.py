@@ -614,6 +614,36 @@ def test_unrun_gates_are_not_read_as_passed(tmp_path):
     assert completeness == []
 
 
+def test_ranking_gates_on_analysis_stage_are_not_unexpected(tmp_path):
+    # 2026-12-08 controlled cycle: rank_candidates evaluates
+    # duplicate_candidate/candidate_well_formed/volatility for every
+    # enriched candidate; one that fails ranking stays at stage
+    # "analysis" carrying all three. That is complete evidence, not
+    # an unexpected gate. A partial set is a dropped gate.
+    trace, _, _ = _fresh_trace(tmp_path)
+    ranked = next(s for s in trace.symbols if s.stage == "ranked")
+    demoted = _replace(ranked, stage="analysis", gates=[
+        g for g in ranked.gates
+        if g.gate not in ("ema_signal", "bollinger_adx_signal",
+                          "signal_computed", "equity_cap")])
+    assert {g.gate for g in demoted.gates} >= {
+        "duplicate_candidate", "candidate_well_formed", "volatility"}
+    whole = _replace(trace, symbols=[
+        demoted if s.instrument == demoted.instrument else s
+        for s in trace.symbols])
+    assert check_gate_completeness(whole) == []
+
+    partial = _replace(demoted, gates=[
+        g for g in demoted.gates if g.gate != "volatility"])
+    broken = _replace(trace, symbols=[
+        partial if s.instrument == partial.instrument else s
+        for s in trace.symbols])
+    mismatches = check_gate_completeness(broken)
+    assert any(m.get("kind") == "missing_required_gate"
+               and m.get("gate") == "volatility"
+               for m in mismatches)
+
+
 def test_source_sha_validation_and_evidence_marking(tmp_path):
     # F-06: only a full 40-hex commit SHA counts as evidence.
     assert is_valid_source_sha(SOURCE_SHA) is True

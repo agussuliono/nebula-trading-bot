@@ -1675,9 +1675,14 @@ _ANALYSIS_GATES = _UNIVERSE_GATES | {
     "closed_candles", "candle_fresh", "data_points",
     "signal_candle_traded", "volatility_available", "lengan_c_pair",
     "candle_stage_error",
+    # rank_candidates evaluates these for every enriched candidate,
+    # eligible or not; a candidate that fails ranking stays at stage
+    # "analysis" yet carries them (proven by the 2026-12-08 controlled
+    # cycle: TRX/XLM). They are required only once ranking ran — see
+    # the all-or-none rule in check_gate_completeness.
+    "duplicate_candidate", "candidate_well_formed", "volatility",
 }
 _RANKED_GATES = _ANALYSIS_GATES | {
-    "duplicate_candidate", "candidate_well_formed", "volatility",
     "ema_signal", "bollinger_adx_signal", "signal_computed",
     "equity_cap",
 }
@@ -1800,6 +1805,14 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                                               "evaluated for the "
                                               "bollinger_adx strategy",
                                 })
+        if symbol.stage == "analysis":
+            # Ranking gates are all-or-none at analysis: present means
+            # rank_candidates ran and the candidate failed ranking;
+            # a partial set is a dropped gate, never a pass.
+            ranking_gates = {"duplicate_candidate",
+                             "candidate_well_formed", "volatility"}
+            if present & ranking_gates:
+                required |= ranking_gates
         if symbol.stage == "ranked":
             required |= {"duplicate_candidate", "candidate_well_formed",
                          "volatility"}
