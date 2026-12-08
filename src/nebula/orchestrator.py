@@ -152,11 +152,62 @@ class ExecutionOrchestrator:
         return observation, equity
 
     def _inject_equity(self, equity):
-        """Pin this cycle's observed equity into the runtime policy."""
+        """Pin this cycle's observed equity into the runtime policy.
+
+        Fail-closed (PR #37 re-audit): a Bollinger runtime whose
+        policy cannot carry equity_quote must refuse explicitly —
+        silently sizing without the 0.5% cap is exactly the C-02
+        failure this wiring exists to prevent.
+        """
         policy = getattr(self.runtime, "policy", None)
-        if policy is not None and hasattr(policy, "equity_quote"):
-            self.runtime.policy = _dataclass_replace(
-                policy, equity_quote=equity)
+        if policy is None or not hasattr(policy, "equity_quote"):
+            raise ExecutionOrchestrationError(
+                "Bollinger runtime policy has no equity_quote field; "
+                "refusing to size without the equity cap")
+        self.runtime.policy = _dataclass_replace(
+            policy, equity_quote=equity)
+
+    def _now_ms(self):
+        """Cycle clock: the runtime's clock when it has one."""
+        runtime_now = getattr(self.runtime, "_now", None)
+        if callable(runtime_now):
+            return int(runtime_now().timestamp() * 1000)
+        return int(time.time() * 1000)
+
+    def _validated_exit_bid_price(self, instrument):
+        """Fresh, sane limit price for the SMA-exit sell (C03-03).
+
+        Validates the ticker BEFORE it is used for anything: bid
+        positive/finite, timestamp present, not in the future, and
+        within market_data_max_age_ms. Raises ValueError otherwise;
+        the caller must not cancel the OCO on a failed validation.
+        """
+        tickers = self.client.get_tickers()
+        ticker = next((row for row in tickers
+                       if isinstance(row, dict)
+                       and row.get("instId") == instrument), None)
+        if ticker is None:
+            raise ValueError("exit ticker is missing")
+        bid = Decimal(str(ticker["bidPx"]))
+        if not bid.is_finite() or bid <= 0:
+            raise ValueError("exit bid is not positive and finite")
+        ts_raw = ticker.get("ts")
+        if ts_raw is None or not str(ts_raw).strip().isdigit():
+            raise ValueError("exit ticker timestamp is missing")
+        age_ms = self._now_ms() - int(ts_raw)
+        max_age = getattr(self.settings, "market_data_max_age_ms",
+                          30_000)
+        if age_ms < 0:
+            raise ValueError("exit ticker timestamp is in the future")
+        if age_ms > max_age:
+            raise ValueError("exit ticker is stale")
+        from .instruments import SpotInstrument
+        spec = SpotInstrument.from_okx(
+            self.client.get_spot_instrument(instrument))
+        price = (bid // spec.tick_size) * spec.tick_size
+        if price <= 0:
+            raise ValueError("bid below one tick")
+        return price
 
     def _position_strategy(self, owner):
         """Owning strategy of the locked position (legacy = EMA)."""
@@ -236,6 +287,43 @@ class ExecutionOrchestrator:
             "sma30": evaluation.get("sma30"),
             "reason": evaluation.get("reason"),
         })
+        # C03-03: validate a fresh bid BEFORE touching the OCO. A
+        # stale/future/missing ticker must leave protection intact.
+        try:
+            self._validated_exit_bid_price(instrument)
+        except Exception as exc:
+            self._record("sma_exit_blocked_no_price", {
+                "instrument": instrument, "candle_ts": candle_ts,
+                "stage": "pre_cancel",
+                "error_type": type(exc).__name__})
+            return {
+                "mode": "demo_execution",
+                "status": "sma_exit_blocked_no_price",
+                "sma_exit": evaluation,
+                "error_type": type(exc).__name__,
+                "position_lock_retained": True,
+                "order_submission_attempts": 0,
+            }
+        # C03-05: durable exit decision BEFORE the cancel, so any
+        # failure after the cancel (API error included) resumes as
+        # exit-in-progress instead of a manual block. If the record
+        # cannot be written, do not cancel.
+        try:
+            self.state.record_exit_requested(owner, instrument,
+                                             candle_ts)
+        except Exception as exc:
+            self._record("sma_exit_blocked_exit_request_unrecorded", {
+                "instrument": instrument, "candle_ts": candle_ts,
+                "error_type": type(exc).__name__})
+            return {
+                "mode": "demo_execution",
+                "status": "sma_exit_blocked_protection_uncertain",
+                "sma_exit": evaluation,
+                "error_type": type(exc).__name__,
+                "position_lock_retained": True,
+                "do_not_retry": True,
+                "order_submission_attempts": 0,
+            }
         try:
             cancel = protection.cancel_oco_for_exit(owner)
         except Exception as exc:
@@ -251,9 +339,13 @@ class ExecutionOrchestrator:
                 "do_not_retry": True,
                 "order_submission_attempts": 0,
             }
-        # OCO verified canceled: size the sell from reconciled net
-        # inventory (the same figure reserve_exit_intent enforces).
+        # OCO verified canceled. Reconcile any spawned child
+        # orders/fills first (a child may have partially filled in
+        # the race before the cancel landed), then size the sell
+        # from reconciled net inventory (the same figure
+        # reserve_exit_intent enforces).
         try:
+            protection.reconcile_exit_children(owner)
             inventory = protection.position_inventory(owner)
         except Exception as exc:
             return {
@@ -279,20 +371,10 @@ class ExecutionOrchestrator:
                 "order_submission_attempts": 0,
             }
         # Limit sell at the fresh bid (no market-order path exists);
-        # tick-floored so the price is always valid.
+        # re-validated after the cancel (C03-03) and tick-floored so
+        # the price is always valid.
         try:
-            tickers = self.client.get_tickers()
-            ticker = next((row for row in tickers
-                           if row.get("instId") == instrument), None)
-            bid = Decimal(str(ticker["bidPx"])) if ticker else None
-            from .instruments import SpotInstrument
-            spec = SpotInstrument.from_okx(
-                self.client.get_spot_instrument(instrument))
-            if bid is None or not bid.is_finite() or bid <= 0:
-                raise ValueError("fresh bid price is missing")
-            price = (bid // spec.tick_size) * spec.tick_size
-            if price <= 0:
-                raise ValueError("bid below one tick")
+            price = self._validated_exit_bid_price(instrument)
         except Exception as exc:
             self._record("sma_exit_blocked_no_price", {
                 "instrument": instrument, "candle_ts": candle_ts,
@@ -383,6 +465,7 @@ class ExecutionOrchestrator:
     def run_once(self, *, execute: bool = False) -> dict:
         if type(execute) is not bool:
             raise ValueError("execute must be a boolean")
+        entry_halted = False
 
         if execute:
             try:
@@ -408,15 +491,19 @@ class ExecutionOrchestrator:
                     "execution": "not_started",
                     "order_submission_attempts": 0,
                 }
+            # C03-02: a halted breaker (daily loss or emergency
+            # stop) blocks NEW ENTRY only. Startup recovery,
+            # reconciliation, and risk-reducing exit management
+            # below must still run — a halted cycle that cannot
+            # exit leaves the position unmanaged. This mirrors
+            # CircuitBreaker.check_order_allowed("sell"), which
+            # allows risk-reducing sells under both halts. The
+            # entry gate is re-checked before any entry submission.
+            entry_halted = False
             try:
                 self.breaker.check_entry_allowed()
             except SafetyError:
-                return {
-                    "mode": "demo_execution_blocked",
-                    "status": "circuit_breaker_or_emergency_stop",
-                    "execution": "not_started",
-                    "order_submission_attempts": 0,
-                }
+                entry_halted = True
 
         # C-02: on the execute path, Lengan C sizing needs observed
         # equity BEFORE the scan builds the candidate plan, so the
@@ -437,7 +524,15 @@ class ExecutionOrchestrator:
                                       "error_type": type(exc).__name__}
                 equity = None
             equity_observed = equity is not None
-            self._inject_equity(equity)
+            try:
+                self._inject_equity(equity)
+            except ExecutionOrchestrationError as exc:
+                # No equity field = no capped sizing = no entry;
+                # exit monitoring below is unaffected.
+                equity_observed = False
+                equity_observation = {
+                    **(equity_observation or {}), "observed": False,
+                    "error_type": type(exc).__name__}
 
         # Public market scan only. It never calls an order-writing endpoint.
         scan = self.runtime.run_once()
@@ -519,11 +614,13 @@ class ExecutionOrchestrator:
             recovery_status = recovery_result.get("status")
             if recovery_status == "position_reconciled_protection_active":
                 owner = recovery_result.get("position_client_order_id")
-                # C-03: a Bollinger-owned position exits on
-                # close < SMA30. EMA/legacy positions and EMA
-                # cycles keep the previous behaviour exactly.
-                if (self.strategy == "bollinger_adx" and owner
-                        and self._position_strategy(owner)
+                # C-03/C03-01: exit management follows the position
+                # OWNER marker, not this cycle's scan strategy. A
+                # default EMA cycle still evaluates/continues the
+                # SMA30 exit of a Bollinger-owned position; entry
+                # (below) still follows the cycle strategy.
+                # EMA/legacy positions are never SMA-exited.
+                if (owner and self._position_strategy(owner)
                         == "bollinger_adx"):
                     lock = self.state.get_position_lock() or {}
                     instrument = lock.get("instrument")
@@ -579,12 +676,14 @@ class ExecutionOrchestrator:
                 )
                 if finalized.get("released") is not True:
                     # C-03 continuation: a partial SMA exit can leave
-                    # inventory with the OCO already canceled. If the
-                    # exit condition still holds, resume selling the
-                    # remainder (fresh candle id) instead of leaving
-                    # the position unprotected with no next step.
-                    if (self.strategy == "bollinger_adx" and owner
-                            and self._position_strategy(owner)
+                    # inventory with the OCO already canceled. Resume
+                    # selling the remainder instead of leaving the
+                    # position unprotected with no next step. Owner
+                    # marker decides (C03-01), not the scan strategy.
+                    # A durable exit_requested means the exit decision
+                    # was already made and protection is gone, so the
+                    # resume does not re-litigate the SMA condition.
+                    if (owner and self._position_strategy(owner)
                             == "bollinger_adx"):
                         lock = self.state.get_position_lock() or {}
                         instrument = lock.get("instrument")
@@ -596,7 +695,15 @@ class ExecutionOrchestrator:
                         if inventory > 0:
                             triggered, evaluation = \
                                 self._evaluate_sma_exit(instrument)
-                            if triggered:
+                            requested = self.state.get_exit_requested(
+                                owner)
+                            if triggered or requested is not None:
+                                if not evaluation.get("candle_ts"):
+                                    evaluation = {
+                                        **evaluation,
+                                        "candle_ts": (
+                                            requested or {}).get(
+                                                "candle_ts")}
                                 stage = "sma_exit_resume"
                                 return self._execute_sma_exit(
                                     owner, instrument, evaluation)
@@ -633,6 +740,16 @@ class ExecutionOrchestrator:
                     "mode": "demo_execution",
                     "status": "no_eligible_buy_candidate",
                     "scan": scan,
+                    "recovery": recovery_result,
+                    "execution": "not_submitted",
+                    "order_submission_attempts": 0,
+                }
+            if entry_halted:
+                # C03-02 entry gate, checked only now that recovery
+                # and exit management have had their chance to run.
+                return {
+                    "mode": "demo_execution_blocked",
+                    "status": "circuit_breaker_or_emergency_stop",
                     "recovery": recovery_result,
                     "execution": "not_submitted",
                     "order_submission_attempts": 0,

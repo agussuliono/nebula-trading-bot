@@ -1,6 +1,19 @@
 from nebula.state import StateStore
 
 
+
+
+def _seed_canceled_protection(state, owner="NBentry",
+                              instrument="BTC-USDT", size="2"):
+    """C03-04: an independent sell now requires a canceled OCO intent."""
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (owner, instrument, "NBP" + owner, size, "130", "90",
+             "canceled"))
+
 def test_exit_intent_fills_are_linked_to_active_entry_only(tmp_path):
     state = StateStore(str(tmp_path / "state.sqlite"))
     assert state.reserve_entry_intent("entry001", "AAA-USDT", 100, "buy")
@@ -8,6 +21,7 @@ def test_exit_intent_fills_are_linked_to_active_entry_only(tmp_path):
     state.update_intent("entry001", "acknowledged", "1001")
     state.save_fill({"instId":"AAA-USDT","ordId":"1001","tradeId":"1","side":"buy",
                      "fillSz":"1","fillPx":"100","fee":"-0.1","feeCcy":"USDT"})
+    _seed_canceled_protection(state, owner="entry001", instrument="AAA-USDT", size="1")
     assert state.reserve_exit_intent("exit001", "AAA-USDT", 101, "sell", "entry001", size="0.2")
     state.update_intent("exit001", "submitting")
     state.update_intent("exit001", "acknowledged", "1002")
@@ -75,6 +89,7 @@ def test_position_context_exposes_terminal_entry_and_unresolved_exit_state(tmp_p
             VALUES('entry1','1001','filled','1','1','100','-0.1','USDT')""")
     state.save_fill({"instId":"AAA-USDT","ordId":"1001","tradeId":"1","side":"buy",
                      "fillSz":"1","fillPx":"100","fee":"-0.1","feeCcy":"USDT"})
+    _seed_canceled_protection(state, owner="entry1", instrument="AAA-USDT", size="1")
     assert state.reserve_exit_intent("exit1", "AAA-USDT", 2, "sell", "entry1", size="1")
     state.update_intent("exit1", "submitting")
     state.update_intent("exit1", "acknowledged", "1002")

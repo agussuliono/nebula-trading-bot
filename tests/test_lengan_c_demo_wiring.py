@@ -267,9 +267,12 @@ class _FakeRuntime:
 
 
 class _FakeAuthorizer:
+    # No module-load timestamp: observe_equity stamps a fresh one at
+    # call time, so a long full-suite run cannot make the fixture
+    # stale against the 30s production freshness bound (CI flake).
+    # Tests that need a specific timestamp set it explicitly.
     equity_result = {"observed": True, "daily_pnl_quote": "0",
-                     "equity_quote": "10000",
-                     "timestamp_ms": int(time.time() * 1000)}
+                     "equity_quote": "10000"}
     equity_error = None
 
     def __init__(self, *args, **kwargs):
@@ -278,7 +281,9 @@ class _FakeAuthorizer:
     def observe_equity(self):
         if type(self).equity_error is not None:
             raise type(self).equity_error
-        return dict(type(self).equity_result)
+        result = dict(type(self).equity_result)
+        result.setdefault("timestamp_ms", int(time.time() * 1000))
+        return result
 
 
 class _CleanRecovery:
@@ -302,6 +307,7 @@ class _ProtectedRecovery:
 
 class _FakeOrders:
     instances = []
+    submit_error = None
 
     def __init__(self, client, state, *, circuit_breaker=None,
                  risk_authorizer=None, startup_permit=None):
@@ -310,6 +316,8 @@ class _FakeOrders:
 
     def submit_limit(self, **kwargs):
         self.calls.append(("submit", kwargs))
+        if type(self).submit_error is not None:
+            raise type(self).submit_error
         return {"client_order_id": kwargs["client_order_id"],
                 "exchange_order_id": "9001", "status": "acknowledged"}
 
@@ -322,16 +330,32 @@ class _FakeProtection:
     instances = []
     cancel_error = None
     inventory = "0.1"
+    child_fill = "0"  # partial OCO child fill found post-cancel
 
     def __init__(self, client, state, *, circuit_breaker=None):
         self.calls = []
+        self.state = state
         type(self).instances.append(self)
 
     def cancel_oco_for_exit(self, entry_client_order_id):
-        self.calls.append(("cancel_oco", entry_client_order_id))
+        requested = None
+        getter = getattr(self.state, "get_exit_requested", None)
+        if getter is not None:
+            requested = getter(entry_client_order_id)
+        self.calls.append(("cancel_oco", entry_client_order_id,
+                           requested is not None))
         if type(self).cancel_error is not None:
             raise type(self).cancel_error
         return {"status": "canceled"}
+
+    def reconcile_exit_children(self, entry_client_order_id, **kwargs):
+        self.calls.append(("reconcile_children", entry_client_order_id))
+        remaining = (Decimal(type(self).inventory)
+                     - Decimal(type(self).child_fill))
+        type(self).inventory = format(remaining, "f")
+        type(self).child_fill = "0"
+        return {"status": "canceled", "child_orders": [],
+                "accounting": None, "position_lock_retained": True}
 
     def accounting_for_position(self, entry_client_order_id):
         self.calls.append(("accounting", entry_client_order_id))
@@ -368,6 +392,8 @@ class _ExitClient:
 
     def __init__(self, closes):
         self.closes = closes
+        self.ticker_ts = NOW_MS - 1000
+        self.bid = None
 
     def get_candles(self, inst_id, bar, limit):
         latest = NOW_MS - BAR_MS
@@ -380,8 +406,9 @@ class _ExitClient:
 
     def get_tickers(self):
         last = self.closes[-1]
-        return [{"instId": "BTC-USDT", "bidPx": str(last - 1),
-                 "askPx": str(float(last)), "ts": str(NOW_MS - 1000)}]
+        bid = self.bid if self.bid is not None else str(last - 1)
+        return [{"instId": "BTC-USDT", "bidPx": bid,
+                 "askPx": str(float(last)), "ts": str(self.ticker_ts)}]
 
     def get_spot_instrument(self, inst_id):
         return {"instId": inst_id, "instType": "SPOT", "baseCcy": "BTC",
@@ -402,8 +429,13 @@ def _seed_position(state, *, strategy="bollinger_adx"):
 def _orchestrator(tmp_path, *, client=None, recovery=_CleanRecovery,
                   strategy="bollinger_adx", log=None):
     _FakeOrders.instances = []
+    _FakeOrders.submit_error = None
     _FakeProtection.instances = []
+    _FakeProtection.inventory = "0.1"
+    _FakeProtection.child_fill = "0"
     _FakeAuthorizer.equity_error = None
+    _FakeAuthorizer.equity_result = {
+        "observed": True, "daily_pnl_quote": "0", "equity_quote": "10000"}
     _FakeProtection.cancel_error = None
     _FakeProtection.finalize_released = True
     state = StateStore(str(tmp_path / "orchestrator.db"))
@@ -603,3 +635,266 @@ def test_sma_exit_evaluation_failure_keeps_protection(tmp_path):
     assert result["status"] == "existing_position_protected"
     assert result["sma_exit"]["evaluated"] is False
     assert result["order_submission_attempts"] == 0
+
+
+# ---------------------------------------------------------------------------
+# PR #37 re-audit HOLD fixes: C03-01..05, child-fill reconcile, inject
+# ---------------------------------------------------------------------------
+
+def test_ema_cycle_still_exits_bollinger_position(tmp_path):
+    # C03-01: exit follows the position owner marker, not scan strategy.
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery,
+        strategy="ema")
+    _seed_position(state, strategy="bollinger_adx")
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+    orders = _FakeOrders.instances[-1]
+    assert any(c[0] == "submit" and c[1]["side"] == "sell"
+               for c in orders.calls)
+
+
+@pytest.mark.parametrize("marker", ["ema", None])
+def test_ema_cycle_never_exits_ema_or_legacy_position(tmp_path, marker):
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery,
+        strategy="ema")
+    _seed_position(state, strategy=marker)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "existing_position_protected"
+    assert result["order_submission_attempts"] == 0
+
+
+def test_ema_cycle_resumes_partial_bollinger_exit(tmp_path):
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ExitInProgressRecovery,
+        strategy="ema")
+    _seed_position(state, strategy="bollinger_adx")
+    _FakeProtection.finalize_released = False
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+
+
+def test_breaker_halt_still_exits_but_blocks_entry(tmp_path):
+    # C03-02: emergency stop must not block risk-reducing exit.
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    orchestrator.breaker.engage_emergency_stop("test halt")
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+
+
+def test_daily_loss_halt_resumes_unprotected_partial_exit(tmp_path):
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ExitInProgressRecovery)
+    _seed_position(state)
+    _FakeProtection.finalize_released = False
+    orchestrator.breaker.record_closed_trade("NBPAST", "-400")
+    assert orchestrator.breaker.status()["halted"] is True
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+
+
+def test_breaker_halt_blocks_new_entry_after_recovery(tmp_path):
+    orchestrator, _, _ = _orchestrator(tmp_path)
+    orchestrator.breaker.engage_emergency_stop("test halt")
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "circuit_breaker_or_emergency_stop"
+    assert result["order_submission_attempts"] == 0
+    assert not _FakeOrders.instances or \
+        not _FakeOrders.instances[-1].calls
+
+
+@pytest.mark.parametrize("ticker_ts", [NOW_MS - 120_000, NOW_MS + 60_000])
+def test_stale_or_future_bid_never_cancels_oco(tmp_path, ticker_ts):
+    # C03-03: bid freshness validated BEFORE the OCO cancel.
+    client = _ExitClient(_exit_closes())
+    client.ticker_ts = ticker_ts
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_blocked_no_price", result
+    assert result["position_lock_retained"] is True
+    protection = _FakeProtection.instances[-1]
+    assert not any(c[0] == "cancel_oco" for c in protection.calls)
+    assert not _FakeOrders.instances or \
+        not _FakeOrders.instances[-1].calls
+
+
+def test_reserve_exit_intent_requires_canceled_protection(tmp_path):
+    # C03-04: no protection intent at all -> sell refused.
+    state = StateStore(str(tmp_path / "state.db"))
+    _seed_position(state)
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO fills(instrument,exchange_order_id,trade_id,"
+            "side,fill_size,fill_price,fee,fee_currency,raw_json) "
+            "VALUES('BTC-USDT','111','1','buy','0.1','1079','0','USDT',"
+            "'{}')")
+        db.execute(
+            "UPDATE intents SET exchange_order_id='111' "
+            "WHERE client_order_id=?", (OWNER,))
+    with pytest.raises(RuntimeError, match="OCO"):
+        state.reserve_exit_intent("NBEXIT1", "BTC-USDT", NOW_MS, "sell",
+                                  OWNER, size="0.1")
+
+
+def test_exit_requested_recorded_before_oco_cancel(tmp_path):
+    # C03-05: durable exit_requested precedes the cancel.
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+    protection = _FakeProtection.instances[-1]
+    cancel = next(c for c in protection.calls if c[0] == "cancel_oco")
+    assert cancel[2] is True  # exit_requested existed at cancel time
+    requested = state.get_exit_requested(OWNER)
+    assert requested is not None
+    assert requested["instrument"] == "BTC-USDT"
+
+
+def test_failure_after_cancel_before_sell_resumes_next_cycle(tmp_path):
+    # C03-05: ordinary API failure after cancel, before sell reserve.
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    _FakeOrders.submit_error = RuntimeError("order API down")
+    first = orchestrator.run_once(execute=True)
+    assert first["status"] == "sma_exit_sell_blocked", first
+    assert state.get_exit_requested(OWNER) is not None
+    # Next cycle: recovery sees exit-in-progress and resumes the sell.
+    orchestrator2, state2, _ = _orchestrator(
+        tmp_path, client=_ExitClient(_exit_closes()),
+        recovery=_ExitInProgressRecovery)
+    _FakeProtection.finalize_released = False
+    second = orchestrator2.run_once(execute=True)
+    assert second["status"] == "sma_exit_closed", second
+    orders = _FakeOrders.instances[-1]
+    assert any(c[0] == "submit" and c[1]["side"] == "sell"
+               for c in orders.calls)
+
+
+def test_child_fill_found_post_cancel_reduces_sell_size(tmp_path):
+    # Child-fill race: partial OCO child fill reconciled after cancel
+    # must shrink the sell to the remaining inventory.
+    client = _ExitClient(_exit_closes())
+    orchestrator, state, _ = _orchestrator(
+        tmp_path, client=client, recovery=_ProtectedRecovery)
+    _seed_position(state)
+    _FakeProtection.child_fill = "0.04"
+    result = orchestrator.run_once(execute=True)
+    assert result["status"] == "sma_exit_closed", result
+    protection = _FakeProtection.instances[-1]
+    kinds = [c[0] for c in protection.calls]
+    assert kinds.index("cancel_oco") < kinds.index("reconcile_children")
+    orders = _FakeOrders.instances[-1]
+    sell = next(c for c in orders.calls if c[0] == "submit")
+    assert Decimal(sell[1]["size"]) == Decimal("0.06")
+
+
+def test_inject_equity_refuses_runtime_without_equity_field(tmp_path):
+    # _inject_equity must not silently no-op for a Bollinger runtime
+    # whose policy cannot carry equity.
+    orchestrator, _, runtime = _orchestrator(tmp_path)
+    runtime.policy = SimpleNamespace(strategy="bollinger_adx")
+    with pytest.raises(Exception, match="equity"):
+        orchestrator._inject_equity(Decimal("10000"))
+    # Entry path refuses explicitly instead of sizing uncapped.
+    runtime.policy = RuntimePolicy(
+        bar="4H", strategy="bollinger_adx",
+        entry_plan_policy=_fixed_pct_plan_policy())
+    _FakeAuthorizer.equity_error = RuntimeError("no equity")
+    result = orchestrator.run_once(execute=True)
+    assert result["order_submission_attempts"] == 0
+    assert result["status"] == "equity_observation_failed"
+
+
+def _startup_exit_scenario(tmp_path, *, with_exit_requested):
+    """Real StartupRecovery over a canceled OCO with no sell intent."""
+    from types import SimpleNamespace as NS
+
+    from nebula.account_ledger import AccountLedger
+    from nebula.startup import StartupRecovery
+
+    state = StateStore(str(tmp_path / "startup.db"))
+    AccountLedger(state).establish_daily_baseline(
+        equity_quote="1000", timestamp_ms=1795132800000,
+        account_fingerprint="demo-account-hash")
+    _seed_position(state)
+    state.update_intent(OWNER, "submitting")
+    state.update_intent(OWNER, "acknowledged", "10001")
+    state.update_intent(OWNER, "filled", "10001")
+    state.save_order_snapshot(OWNER, {
+        "ordId": "10001", "state": "filled", "sz": "0.1",
+        "accFillSz": "0.1", "avgPx": "1079",
+        "fee": "0", "feeCcy": "USDT"})
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (OWNER, "BTC-USDT", "NBPTEST", "0.1", "1143.7", "1057.5",
+             "canceled"))
+    if with_exit_requested:
+        state.record_exit_requested(OWNER, "BTC-USDT", NOW_MS - BAR_MS)
+
+    class Client:
+        settings = NS(demo_account_exclusive=True,
+                      max_daily_loss_quote=350)
+
+        def get_balance(self):
+            return [{"details": [
+                {"ccy": "USDT", "availBal": "1000", "frozenBal": "0",
+                 "liab": "0"},
+                {"ccy": "BTC", "availBal": "0.1", "frozenBal": "0",
+                 "liab": "0"}]}]
+
+        def get_pending_orders(self, inst_type="SPOT"):
+            return []
+
+        def get_pending_algo_orders(self, ord_type="oco"):
+            return []
+
+    class Orders:
+        def reconcile_all(self):
+            return []
+
+    class Protection:
+        def sync_entry_fills(self, owner):
+            return 0
+
+        def reconcile(self, owner):
+            return {"status": "canceled"}
+
+        def accounting_for_position(self, owner):
+            return {"accounting_complete": True,
+                    "is_flat_by_fill_ledger": False,
+                    "base_inventory_delta": "0.1",
+                    "realized_pnl_quote": None}
+
+    recovery = StartupRecovery(Client(), state, orders=Orders(),
+                               protection=Protection())
+    return recovery.run()
+
+
+def test_startup_recognizes_exit_requested_canceled_oco(tmp_path):
+    result = _startup_exit_scenario(tmp_path, with_exit_requested=True)
+    assert result["status"] == "position_reconciled_exit_in_progress", \
+        result
+    assert result["entry_authorized"] is False
+
+
+def test_startup_canceled_oco_without_exit_requested_still_blocks(tmp_path):
+    result = _startup_exit_scenario(tmp_path, with_exit_requested=False)
+    assert result["status"] == "blocked_reconciliation_failure", result
+    assert result["entry_authorized"] is False

@@ -242,6 +242,7 @@ def test_exit_size_cannot_exceed_reconciled_net_inventory(tmp_path):
             "side": "buy", "fillSz": "2", "fillPx": "100", "fee": "-0.1",
             "feeCcy": "USDT", "fillTime": "2026-11-26T00:00:00Z"}
     assert state.save_fill(fill)
+    _seed_canceled_protection(state)
     with pytest.raises(RuntimeError, match="net inventory"):
         state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="3")
     assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="2")
@@ -328,6 +329,18 @@ def test_outcome_observation_after_submission_failure(tmp_path, monkeypatch, cap
     assert output["outcome_observation"]["recorded_events"] >= 1
 
 
+def _seed_canceled_protection(state, owner="NBentry",
+                              instrument="BTC-USDT", size="2"):
+    """C03-04: an independent sell now requires a canceled OCO intent."""
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (owner, instrument, "NBP" + owner, size, "130", "90",
+             "canceled"))
+
+
 def _filled_entry(state, size="2", fee="-0.1", fee_ccy="USDT"):
     risk_plan = {"instrument": "BTC-USDT", "size": size, "entry_price": "100",
                  "stop_loss": "90", "take_profit": "130", "risk_to_stop_quote": "20"}
@@ -362,6 +375,7 @@ def test_protection_reservation_cannot_exceed_net_inventory(tmp_path):
 def test_sell_base_fee_reduces_inventory_for_next_sell(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2")
+    _seed_canceled_protection(state)
     assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="1")
     state.update_intent("NBexit", "submitting", "222")
     state.update_intent("NBexit", "acknowledged", "222")
@@ -416,6 +430,7 @@ def test_snapshot_base_fee_reduces_protection_inventory(tmp_path):
 def test_snapshot_sell_without_ledger_reduces_inventory(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2")
+    _seed_canceled_protection(state)
     assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="1")
     state.update_intent("NBexit", "submitting", "222")
     state.update_intent("NBexit", "acknowledged", "222")
@@ -431,6 +446,7 @@ def test_snapshot_sell_without_ledger_reduces_inventory(tmp_path):
 def test_positive_base_rebate_increases_inventory(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2", fee="0.1", fee_ccy="BTC")
+    _seed_canceled_protection(state)
     with pytest.raises(RuntimeError, match="net inventory"):
         state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="2.2")
     assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="2.1")
@@ -463,7 +479,11 @@ def test_cycle_gap_report_unknown_for_invalid_candle_timestamp(tmp_path):
 def test_ambiguous_sell_without_exchange_id_fails_closed(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2")
-    assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="1")
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO intents(client_order_id,instrument,candle_ts,"
+            "side,status,position_client_order_id) "
+            "VALUES('NBexit','BTC-USDT',2,'sell','reserved','NBentry')")
     state.update_intent("NBexit", "submitting")
     state.update_intent("NBexit", "submission_unknown")
     with pytest.raises(ValueError, match="incomplete"):
@@ -500,6 +520,7 @@ def test_ledger_snapshot_overlap_never_double_counts(tmp_path):
     state.save_order_snapshot("NBentry", {"ordId": "111", "state": "filled", "sz": "2",
                                           "accFillSz": "2", "avgPx": "100",
                                           "fee": "-0.1", "feeCcy": "USDT"})
+    _seed_canceled_protection(state)
     with pytest.raises(RuntimeError, match="net inventory"):
         state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="2.1")
     assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="2")
@@ -529,7 +550,11 @@ def test_child_order_fee_and_unknown_state_reconciled(tmp_path):
 def test_acknowledged_sell_without_evidence_fails_closed(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2")
-    assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="1")
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO intents(client_order_id,instrument,candle_ts,"
+            "side,status,position_client_order_id) "
+            "VALUES('NBexit','BTC-USDT',2,'sell','reserved','NBentry')")
     state.update_intent("NBexit", "submitting")
     state.update_intent("NBexit", "submission_unknown")
     state.update_intent("NBexit", "acknowledged")
@@ -572,7 +597,11 @@ def test_filled_snapshot_without_fee_evidence_rejected(tmp_path):
 def test_reserved_sell_blocks_later_oco_reservation(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2")
-    assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="1")
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO intents(client_order_id,instrument,candle_ts,"
+            "side,status,position_client_order_id) "
+            "VALUES('NBexit','BTC-USDT',2,'sell','reserved','NBentry')")
     with pytest.raises(ValueError, match="unresolved independent sell"):
         state.reserve_protection_intent(
             entry_client_order_id="NBentry", instrument="BTC-USDT",
@@ -584,7 +613,11 @@ def test_reserved_sell_blocks_later_oco_reservation(tmp_path):
 def test_live_sell_without_fill_blocks_oco_reservation(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry(state, size="2")
-    assert state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="1")
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO intents(client_order_id,instrument,candle_ts,"
+            "side,status,position_client_order_id) "
+            "VALUES('NBexit','BTC-USDT',2,'sell','reserved','NBentry')")
     state.update_intent("NBexit", "submitting", "222")
     state.update_intent("NBexit", "acknowledged", "222")
     state.update_intent("NBexit", "live", "222")
@@ -996,6 +1029,7 @@ def test_manual_reconciliation_rejects_earlier_position_not_proven_closed(tmp_pa
 def test_manual_reconciliation_accepts_after_earlier_position_proven_closed(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry_named(state, "NBentryB", "222", "0.6", fill_time="500")
+    _seed_canceled_protection(state, owner="NBentryB", size="0.6")
     assert state.reserve_exit_intent("NBexitB", "BTC-USDT", 5, "sell", "NBentryB", size="0.6")
     state.update_intent("NBexitB", "submitting", "444")
     state.update_intent("NBexitB", "acknowledged", "444")
@@ -1063,6 +1097,7 @@ def test_manual_reconciliation_rejects_buy_partial_after_closing_sell(tmp_path):
                      "side": "buy", "fillSz": "0.3", "fillPx": "100",
                      "fee": "-0.1", "feeCcy": "USDT", "clOrdId": "NBentryB",
                      "fillTime": "900"})
+    _seed_canceled_protection(state, owner="NBentryB", size="0.6")
     assert state.reserve_exit_intent("NBexitB", "BTC-USDT", 5, "sell", "NBentryB", size="0.3")
     state.update_intent("NBexitB", "submitting", "444")
     state.update_intent("NBexitB", "acknowledged", "444")
@@ -1137,6 +1172,7 @@ def test_manual_reconciliation_rejects_unregistered_child_closure(tmp_path):
 def test_manual_reconciliation_rejects_same_buy_sell_timestamp_closure(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry_named(state, "NBentryB", "222", "0.6", fill_time="700")
+    _seed_canceled_protection(state, owner="NBentryB", size="0.6")
     assert state.reserve_exit_intent("NBexitB", "BTC-USDT", 5, "sell", "NBentryB", size="0.6")
     state.update_intent("NBexitB", "submitting", "444")
     state.update_intent("NBexitB", "acknowledged", "444")
@@ -1156,6 +1192,7 @@ def test_manual_reconciliation_rejects_same_buy_sell_timestamp_closure(tmp_path)
 def test_manual_reconciliation_accepts_staged_partial_sell_closure(tmp_path):
     state = StateStore(str(tmp_path / "state.db"))
     _filled_entry_named(state, "NBentryB", "222", "0.6", fill_time="500")
+    _seed_canceled_protection(state, owner="NBentryB", size="0.6")
     assert state.reserve_exit_intent("NBexitB", "BTC-USDT", 5, "sell", "NBentryB", size="0.6")
     state.update_intent("NBexitB", "submitting", "444")
     state.update_intent("NBexitB", "acknowledged", "444")

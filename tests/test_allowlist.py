@@ -60,6 +60,19 @@ ALLOWED_OVERLAP_8 = ["ADA", "BTC", "DOGE", "ETH", "LTC", "NEAR", "SOL", "XRP"]
 
 # --- Canonical list -------------------------------------------------------
 
+
+
+def _seed_canceled_protection(state, owner="NBentry",
+                              instrument="BTC-USDT", size="2"):
+    """C03-04: an independent sell now requires a canceled OCO intent."""
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (owner, instrument, "NBP" + owner, size, "130", "90",
+             "canceled"))
+
 def test_canonical_allowlist_is_exactly_the_20_key_assets():
     assert DEMO_ASSET_ALLOWLIST == frozenset(CANONICAL_20)
     assert len(DEMO_ASSET_ALLOWLIST) == 20
@@ -594,6 +607,7 @@ def test_entry_plan_and_intents_carry_allowlist_version(tmp_path):
         "accFillSz": "0.01", "avgPx": "50000",
         "fee": "-0.01", "feeCcy": "USDT",
     })
+    _seed_canceled_protection(state, owner="NBVER", size="1")
     assert state.reserve_exit_intent(
         "NBVEREXIT", "BTC-USDT", 200, "sell", "NBVER", size="0.005")
     assert state.get_intent("NBVEREXIT")["allowlist_version"] == ALLOWLIST_VERSION

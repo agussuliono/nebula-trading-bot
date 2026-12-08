@@ -760,12 +760,17 @@ class StateStore:
                 "SELECT status FROM protection_intents WHERE entry_client_order_id=?",
                 (position_client_order_id,),
             ).fetchone()
-            if protection and protection["status"] != "canceled":
-                # C-03: the SMA30 exit cancels the OCO first and only
-                # then sells; a verified-canceled protection intent
-                # is the one state where an independent sell is the
-                # intended next step. Every other state (active,
-                # triggered, unknown, failed) still blocks it.
+            if not protection or protection["status"] != "canceled":
+                # C-03/C03-04: the SMA30 exit cancels the OCO first
+                # and only then sells; a verified-canceled protection
+                # intent is the one state where an independent sell is
+                # the intended next step. No protection intent at all
+                # is NOT a legitimate sell path either — every filled
+                # position in this system carries a durable OCO
+                # intent, so its absence means state cannot prove the
+                # position was ever protected/exited in order. Every
+                # other state (active, triggered, unknown, failed)
+                # also blocks it.
                 raise RuntimeError(
                     "Independent sell order is blocked while a durable OCO protection intent exists"
                 )
@@ -811,6 +816,56 @@ class StateStore:
                 "AND side='sell' ORDER BY created_at, client_order_id",
                 (position_client_order_id,)).fetchall()
             return [dict(row) for row in rows]
+
+    def record_exit_requested(self, position_client_order_id: str,
+                              instrument: str, candle_ts: int) -> bool:
+        """Durable SMA-exit decision, recorded BEFORE the OCO cancel.
+
+        C03-05: if anything fails after the cancel but before the
+        sell intent is reserved (ordinary API error, not only a
+        crash), startup recovery must be able to tell "exit was
+        decided, OCO canceled, sell not yet placed" (resumable)
+        apart from "OCO canceled for unknown reasons" (manual
+        block). Idempotent per owner: the first record wins.
+        Returns True when this call inserted the record.
+        """
+        import json as _json
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT 1 FROM audit_events WHERE event_type="
+                "'exit_requested' AND client_order_id=? LIMIT 1",
+                (position_client_order_id,)).fetchone()
+            if existing:
+                return False
+            db.execute(
+                "INSERT INTO audit_events(event_type,client_order_id,"
+                "details_json) VALUES(?,?,?)",
+                ("exit_requested", position_client_order_id,
+                 _json.dumps({"instrument": instrument,
+                              "candle_ts": int(candle_ts),
+                              "strategy": "bollinger_adx"},
+                             sort_keys=True)))
+            return True
+
+    def get_exit_requested(self, position_client_order_id: str) -> dict[str, Any] | None:
+        """The durable exit_requested record for an owner, if any."""
+        import json as _json
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT details_json,created_at FROM audit_events "
+                "WHERE event_type='exit_requested' AND client_order_id=? "
+                "ORDER BY id LIMIT 1",
+                (position_client_order_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            details = _json.loads(row["details_json"] or "{}")
+        except ValueError:
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
+        return {**details, "created_at": row["created_at"]}
 
     def get_position_lock(self) -> dict[str, Any] | None:
         with self._connect() as db:

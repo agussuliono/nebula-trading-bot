@@ -538,7 +538,21 @@ class DemoProtectionManager:
         self.state.record_event("sma_exit_oco_canceled",
                                 entry_client_order_id,
                                 {"instrument": intent["instrument"]})
-        return {**updated, "already_canceled": False}
+        # Child-fill race: a child may have partially filled just
+        # before the cancel landed. Discover children from the
+        # verified-canceled algo row and reconcile their fills now,
+        # before the caller sizes any sell. Failure is fail-closed:
+        # the durable exit_requested lets the next cycle resume.
+        child_ids = row.get("ordIdList") or (
+            [row["ordId"]] if row.get("ordId") else [])
+        child_reconciliation = None
+        if child_ids or self.state.list_exit_child_orders(
+                entry_client_order_id):
+            child_reconciliation = self.reconcile_exit_children(
+                entry_client_order_id,
+                child_order_ids=child_ids or None)
+        return {**updated, "already_canceled": False,
+                "child_reconciliation": child_reconciliation}
 
     def position_inventory(self, entry_client_order_id: str) -> Decimal:
         """Net base inventory from the reconciled fill ledger."""

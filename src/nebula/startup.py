@@ -469,12 +469,15 @@ class StartupRecovery:
                 }
 
             if protection_status == "canceled" and \
-                    self.state.list_exit_intents(owner):
+                    (self.state.list_exit_intents(owner)
+                     or self.state.get_exit_requested(owner) is not None):
                 # C-03 continuation: the SMA30 exit verified-cancelled
                 # the OCO and submitted a linked sell; an interruption
                 # after that point resumes as exit-in-progress instead
-                # of a manual-reconciliation block. A canceled OCO
-                # WITHOUT a linked sell intent keeps blocking below.
+                # of a manual-reconciliation block. C03-05: the same
+                # holds when only the durable exit_requested record
+                # exists (failure after cancel, before sell reserve).
+                # A canceled OCO with NEITHER keeps blocking below.
                 accounting = self.protection.accounting_for_position(owner)
                 if accounting.get("accounting_complete") is not True:
                     raise StartupRecoveryError(
