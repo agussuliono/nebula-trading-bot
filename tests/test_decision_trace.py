@@ -12,8 +12,9 @@ from dataclasses import replace as _replace
 import pytest
 
 from nebula.decision_trace import (
-    DecisionTrace, build_snapshot_manifest, candles_sha256,
-    check_gate_completeness, check_snapshot_manifest, compare_decisions,
+    DecisionTrace, build_feed_completeness, build_snapshot_manifest,
+    candles_sha256, check_feed_completeness, check_gate_completeness,
+    check_snapshot_manifest, compare_decisions,
     cycle_completion_status, is_valid_source_sha, replay_decisions,
     replay_pipeline, verify_metrics, verify_trace_integrity,
 )
@@ -1279,28 +1280,42 @@ def test_expected_config_as_a_policy_object(tmp_path):
 
 def test_source_sha_binding_is_required_for_evidence_grade(tmp_path):
     # R-04: a well-formed 40-hex SHA alone is never evidence-grade.
+    # PR #34: the same holds for the feed — evidence grade now needs
+    # all FOUR claims (decision + config + provenance + feed) bound.
     trace, _, _ = _fresh_trace(tmp_path)
     expected = dict(trace.config)
 
     verdict = verify_trace_integrity(trace)
     assert verdict["status"] == "REPRODUCIBLE"
     assert verdict["provenance"] == "PROVENANCE_UNBOUND"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
     assert verdict["evidence_grade"] is False
 
-    # Binding the SHA alone is not enough either: the config is
-    # still unbound.
+    # Binding the SHA alone is not enough either: the config and the
+    # feed are still unbound.
     verdict = verify_trace_integrity(trace, expected_source_sha=SOURCE_SHA)
     assert verdict["provenance"] == "PROVENANCE_BOUND"
     assert verdict["config_status"] == "RUNTIME_CONFIGURATION_UNBOUND"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
     assert verdict["evidence_grade"] is False
 
-    # All three claims together are evidence-grade.
+    # Binding SHA + config but not the feed is still not enough.
     verdict = verify_trace_integrity(
         trace, expected_source_sha=SOURCE_SHA, expected_config=expected)
+    assert verdict["provenance"] == "PROVENANCE_BOUND"
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_COMPLETE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    # All four claims together are evidence-grade.
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA, expected_config=expected,
+        expected_feed=dict(trace.feed_completeness))
     assert verdict["status"] == "REPRODUCIBLE"
     assert verdict["decision_status"] == "SIGNAL_DECISION_REPRODUCIBLE"
     assert verdict["config_status"] == "RUNTIME_CONFIGURATION_COMPLETE"
     assert verdict["provenance"] == "PROVENANCE_BOUND"
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
     assert verdict["evidence_grade"] is True
 
 
@@ -1355,3 +1370,293 @@ def test_complete_cycle_with_failed_replay_is_not_reproducible(tmp_path):
     assert after["complete"] is True
     assert after["reproducible"] is False
     assert after["reproducibility_status"] == "NOT_REPRODUCIBLE"
+
+
+# ---------------------------------------------------------------------------
+# PR #34: feed completeness — a partial snapshot must never pass as
+# REPRODUCIBLE / evidence-grade.
+#
+# Background: the snapshot manifest (R-01) proves the stored rows are
+# internally consistent, not that the snapshot is complete against the
+# universe the exchange returned. A trace reconstructed from a partial
+# feed (29 of 156 instruments) used to verify as REPRODUCIBLE and
+# evidence-grade, because its manifest was consistent with its own 29
+# rows. The feed-completeness record closes that hole in two layers:
+# (1) the record, built by the runtime from the feed as received, is
+# enforced against the stored rows and symbols before any replay;
+# (2) evidence grade additionally requires the feed to be bound to an
+# independently captured expected feed.
+# ---------------------------------------------------------------------------
+
+def _partial_trace(trace, keep=29):
+    """Rebuild a trace from its first `keep` symbols and their rows.
+
+    Simulates a reconstruction that never had the full feed. The
+    manifest is rebuilt from the partial data, so it is internally
+    consistent — the replay from the 29 stored rows reproduces the 29
+    stored decisions exactly, which is why the old verifier blessed
+    this trace. The original feed-completeness record is kept: it
+    still declares the full 156-instrument feed.
+    """
+    kept = sorted(trace.symbols, key=lambda s: s.instrument)[:keep]
+    kept_ids = {s.instrument for s in kept}
+    partial = DecisionTrace.from_dict(trace.to_dict())
+    partial.symbols = kept
+    partial.raw_instruments = [r for r in trace.raw_instruments
+                               if r.get("instId") in kept_ids]
+    partial.raw_tickers = [r for r in trace.raw_tickers
+                           if r.get("instId") in kept_ids]
+    partial.snapshot_manifest = build_snapshot_manifest(
+        partial.raw_instruments, partial.raw_tickers, kept)
+    return partial
+
+
+def test_truncated_trace_with_full_feed_record_is_rejected(tmp_path):
+    # Truncation after the build: rows and symbols cut to 29 while the
+    # feed record still declares the full 156-instrument feed. The
+    # manifest is rebuilt from the partial rows and is consistent
+    # with them — but the feed record still declares the full feed,
+    # so the truncation is caught before any replay, even with SHA +
+    # config + feed all bound. On the old code this verdict was
+    # already NOT_REPRODUCIBLE (via rank-gate mismatches), but for
+    # the wrong reason and without naming the missing symbols; the
+    # feed_completeness_mismatch / feed_symbol_missing kinds are new.
+    trace, _, _ = _fresh_trace(tmp_path)
+    partial = _partial_trace(trace, keep=29)
+    assert len(partial.symbols) == 29
+    assert len(partial.raw_instruments) == 29
+
+    verdict = verify_trace_integrity(
+        partial, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(trace.config),
+        expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["evidence_grade"] is False
+    assert "feed_completeness_mismatch" in _verdict_kinds(verdict)
+    assert "feed_symbol_missing" in _verdict_kinds(verdict)
+
+
+def test_trace_without_feed_completeness_is_not_reproducible(tmp_path):
+    # A legacy trace (or one whose feed record was stripped) cannot
+    # prove its universe is complete — it must fail, never pass on
+    # the strength of the replay alone. Mirrors the manifest test.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = {}
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_missing" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+
+def test_feed_completeness_record_is_checked_directly(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    assert check_feed_completeness(trace) == []
+    record = trace.feed_completeness
+    assert record["source"] == "okx"
+    assert record["instrument_count"] == 156
+    assert record["ticker_count"] == 156
+    assert len(record["instrument_ids"]) == 156
+    assert len(record["ticker_ids"]) == 156
+    assert record["fetched_at_ms"] == trace.now_ms
+
+
+def test_feed_completeness_tampering_is_caught(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+
+    # (a) A well-formed record that disagrees with the stored rows:
+    # rebuilt from a feed with one row removed. The record itself is
+    # valid — the rows are not the feed it declares.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = build_feed_completeness(
+        trace.raw_instruments[:-1], trace.raw_tickers,
+        fetched_at_ms=trace.now_ms)
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_mismatch" in _verdict_kinds(verdict)
+
+    # (b) A record with its binding hash deleted is malformed, not
+    # silently accepted.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    del tampered.feed_completeness["feed_sha256"]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+    # (c) A record whose declared ids were edited without rebuilding
+    # its hash is malformed: the hash binds the record's own fields.
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness["instrument_ids"] = [
+        "ZZZ-USDT" if i == "BTC-USDT" else i
+        for i in tampered.feed_completeness["instrument_ids"]]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+
+def test_one_missing_feed_symbol_fails_closed(tmp_path):
+    # Removing one symbol from the stored trace: the feed record
+    # still declares it, so the verifier names it as a missing feed
+    # symbol — fail-closed, never silently dropped.
+    trace, _, _ = _fresh_trace(tmp_path)
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.symbols = [s for s in tampered.symbols
+                        if s.instrument != "F000-USDT"]
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_symbol_missing" in _verdict_kinds(verdict)
+
+
+def test_expected_feed_binding(tmp_path):
+    trace, _, _ = _fresh_trace(tmp_path)
+    expected = dict(trace.config)
+
+    # (a) No expected feed: the feed is UNBOUND and the trace is
+    # never evidence-grade, even with SHA + config bound.
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA, expected_config=expected)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    # (b) The independently captured complete feed binds it: all
+    # four claims together are evidence-grade.
+    verdict = verify_trace_integrity(
+        trace, expected_source_sha=SOURCE_SHA, expected_config=expected,
+        expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
+    assert verdict["evidence_grade"] is True
+
+    # (c) An expected feed from a different (partial) universe is a
+    # mismatch, not a pass: the trace did not replay the complete
+    # feed the auditor captured.
+    partial = _partial_trace(trace, keep=29)
+    other_feed = build_feed_completeness(
+        partial.raw_instruments, partial.raw_tickers,
+        fetched_at_ms=trace.now_ms)
+    verdict = verify_trace_integrity(trace, expected_feed=other_feed)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
+    assert "feed_identity_mismatch" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+    # (d) An unparseable expected feed cannot vouch for anything.
+    verdict = verify_trace_integrity(trace, expected_feed={"source": "okx"})
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
+    assert "feed_expected_unparseable" in _verdict_kinds(verdict)
+
+
+class _PartialUniverseClient(UniverseClient):
+    """First 29 instruments of the 156 feed: a reconstruction that
+    never had the full universe. It re-runs the pipeline over its own
+    29 rows, so its gates are computed over 29 — fully self-consistent
+    on the old code, which is exactly the auditor's scenario."""
+
+    def __init__(self, keep=29):
+        super().__init__()
+        self.instruments = self.instruments[:keep]
+        self.tickers = self.tickers[:keep]
+
+
+def test_partial_reconstruction_is_never_evidence_grade_without_expected_feed(tmp_path):
+    # Threat-model boundary, stated as a test: the auditor's scenario,
+    # verbatim — a reconstruction built from scratch from a partial
+    # feed (29 of 156), with a self-consistent record for its own 29
+    # rows. The old verifier blessed exactly this trace REPRODUCIBLE
+    # and evidence-grade. The new verifier says, honestly, that its
+    # decisions reproduce from its own snapshot — but its feed is
+    # UNBOUND and it is never evidence-grade. Only the independently
+    # captured complete feed rejects it outright. A forger who also
+    # knows the full 156-id universe could fabricate a consistent
+    # record; catching that needs an external signature, which is out
+    # of scope (see the module docstring) — this test pins the
+    # boundary so no later reader mistakes UNBOUND for a pass.
+    runtime, state = _runtime(tmp_path, _PartialUniverseClient(keep=29))
+    result = runtime.run_once()
+    assert result["prefilter_count"] == 29
+    partial = _stored_trace(state, result)
+
+    verdict = verify_trace_integrity(partial)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    # Even with SHA + config bound, the feed stays unbound.
+    verdict = verify_trace_integrity(
+        partial, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(partial.config))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["provenance"] == "PROVENANCE_BOUND"
+    assert verdict["config_status"] == "RUNTIME_CONFIGURATION_COMPLETE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNBOUND"
+    assert verdict["evidence_grade"] is False
+
+    # With the independently captured complete feed, it is rejected.
+    trace, _, _ = _fresh_trace(tmp_path)
+    verdict = verify_trace_integrity(
+        partial, expected_feed=dict(trace.feed_completeness))
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_MISMATCH"
+    assert "feed_identity_mismatch" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+
+class _SizedClient:
+    """Feed with exactly n instruments (8 allowlisted + XLM + fillers).
+
+    No universe size is special: the completeness proof must work for
+    any n the exchange returns, with no hardcoded 156 anywhere.
+    """
+
+    def __init__(self, n):
+        self.instruments = []
+        self.tickers = []
+        volumes = {}
+        for position, base in enumerate(ALLOWLISTED_8):
+            volumes[base] = 500_000_000 - position * 50_000_000
+        volumes["XLM"] = 7_367_422
+        for i in range(max(0, n - 9)):
+            base = f"F{i:03d}"
+            volumes[base] = max(1_100_000, 60_000_000 - i * 300_000)
+        for base, volume in volumes.items():
+            self.instruments.append(_instrument(base))
+            self.tickers.append(_ticker(f"{base}-USDT", volume=volume))
+
+    def get_instruments(self):
+        return self.instruments
+
+    def get_tickers(self):
+        return self.tickers
+
+    def get_candles(self, inst_id, bar, limit):
+        return _candles()
+
+
+@pytest.mark.parametrize("size", [100, 200])
+def test_feed_completeness_works_for_other_universe_sizes(tmp_path, size):
+    runtime, state = _runtime(tmp_path, _SizedClient(size))
+    result = runtime.run_once()
+    assert result["prefilter_count"] == size
+    stored = _stored_trace(state, result)
+    assert len(stored.feed_completeness["instrument_ids"]) == size
+    assert stored.feed_completeness["instrument_count"] == size
+    verdict = verify_trace_integrity(
+        stored, expected_source_sha=SOURCE_SHA,
+        expected_config=dict(stored.config),
+        expected_feed=dict(stored.feed_completeness))
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert verdict["feed_status"] == "FEED_COMPLETE_BOUND"
+    assert verdict["evidence_grade"] is True
+
+
+def test_feed_completeness_survives_db_round_trip(tmp_path):
+    trace, state, result = _fresh_trace(tmp_path)
+    stored = state.get_decision_trace(result["decision_trace"]["cycle_id"])
+    assert stored is not None
+    assert len(stored["feed_completeness"]["instrument_ids"]) == 156
+    assert stored["feed_completeness"]["instrument_count"] == 156
+    assert stored["feed_completeness"]["ticker_count"] == 156
+    assert stored["feed_completeness"]["source"] == "okx"
+    assert verify_trace_integrity(stored)["status"] == "REPRODUCIBLE"

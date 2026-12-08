@@ -18,8 +18,9 @@ from .allowlist import (
 from .decision_trace import (
     COMPARISON_BOOL, COMPARISON_GTE, COMPARISON_INFO, COMPARISON_LTE,
     COMPARISON_RANGE, DecisionTrace, GateResult, SymbolTrace,
-    allowlist_sha256, build_snapshot_manifest, candles_sha256,
-    finalize_symbol, is_valid_source_sha, new_cycle_id, policy_config,
+    allowlist_sha256, build_feed_completeness, build_snapshot_manifest,
+    candles_sha256, finalize_symbol, is_valid_source_sha, new_cycle_id,
+    policy_config,
 )
 from .entry_plan import EntryPlanPolicy, build_entry_plan
 from .instruments import SpotInstrument
@@ -457,6 +458,15 @@ class ReadOnlyRuntime:
             # time, from the same rows and symbols the trace stores.
             snapshot_manifest=build_snapshot_manifest(
                 raw_instruments, raw_tickers, ordered_symbols),
+            # PR #34: pin the feed-completeness record at build time,
+            # from the raw feed AS RECEIVED, before any filtering.
+            # It declares the full universe the runtime actually
+            # received, so a trace truncated after the build — or
+            # reconstructed from a partial feed without an
+            # independently captured expected feed — cannot pass as
+            # evidence-grade.
+            feed_completeness=build_feed_completeness(
+                raw_instruments, raw_tickers, fetched_at_ms=now_ms),
             # F-06: mark, never guess. A trace whose source SHA is not
             # a valid commit SHA is stored as not-evidence and must
             # never be presented as proof of a cycle.
