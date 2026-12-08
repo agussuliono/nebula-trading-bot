@@ -13,6 +13,26 @@ class Signal:
     candle_ts: int
 
 
+@dataclass(frozen=True)
+class SignalDetail:
+    """A trend signal plus the EMA values behind it (M-01 trace).
+
+    The raw action/reason alone cannot be replayed: a later reader cannot
+    tell whether a cross was real or an artefact of slightly different
+    candle data. Recording the fast/slow EMA at the last two closed
+    candles makes the cross checkable from the stored snapshot.
+    """
+
+    action: str
+    reason: str
+    candle_ts: int
+    ema_fast_last: float | None
+    ema_slow_last: float | None
+    ema_fast_prev: float | None
+    ema_slow_prev: float | None
+    closed_count: int
+
+
 def ema(values: list[float], period: int) -> list[float]:
     if isinstance(period, bool) or not isinstance(period, int) or period <= 0:
         raise ValueError("period must be a positive integer")
@@ -56,15 +76,18 @@ def closed_candles(raw_candles: list[list[str]]) -> list[list[str]]:
     return [row for row in reversed(validated) if row[8] == "1"]
 
 
-def trend_signal(candles: list[list[str]], fast: int = 20, slow: int = 50) -> Signal:
+def trend_signal_detail(candles: list[list[str]], fast: int = 20, slow: int = 50) -> SignalDetail:
+    """Trend signal with the EMA values behind it (M-01 decision trace)."""
     if (isinstance(fast, bool) or isinstance(slow, bool)
             or not isinstance(fast, int) or not isinstance(slow, int)
             or not 0 < fast < slow <= 500):
         raise ValueError("EMA periods must satisfy 0 < fast < slow <= 500")
     rows = closed_candles(candles)
     closes = [float(row[4]) for row in rows]
+    candle_ts = int(rows[-1][0]) if rows else 0
     if len(closes) < slow + 1:
-        return Signal("hold", "insufficient_closed_candles", int(rows[-1][0]) if rows else 0)
+        return SignalDetail("hold", "insufficient_closed_candles", candle_ts,
+                            None, None, None, None, len(rows))
     fast_ema, slow_ema = ema(closes, fast), ema(closes, slow)
     if fast_ema[-1] > slow_ema[-1] and fast_ema[-2] <= slow_ema[-2]:
         action, reason = "buy", "ema_bullish_cross"
@@ -72,4 +95,11 @@ def trend_signal(candles: list[list[str]], fast: int = 20, slow: int = 50) -> Si
         action, reason = "sell", "ema_bearish_cross"
     else:
         action, reason = "hold", "no_crossover"
-    return Signal(action, reason, int(rows[-1][0]))
+    return SignalDetail(action, reason, candle_ts,
+                        fast_ema[-1], slow_ema[-1], fast_ema[-2], slow_ema[-2],
+                        len(rows))
+
+
+def trend_signal(candles: list[list[str]], fast: int = 20, slow: int = 50) -> Signal:
+    detail = trend_signal_detail(candles, fast, slow)
+    return Signal(detail.action, detail.reason, detail.candle_ts)

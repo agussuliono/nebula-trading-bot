@@ -128,7 +128,8 @@ class StateStore:
                 "trade_episodes", "outcome_events",
                 "daily_pnl_events", "emergency_stop", "nebula_schema_meta",
                 "account_bills", "daily_equity_baselines", "daily_equity_marks",
-                "daily_equity_mark_chain",
+                "daily_equity_mark_chain", "decision_traces",
+                "decision_trace_symbols",
             }
             # Any trace of the NEBULA schema marks this as a pre-existing
             # database; a damaged one must never be re-initialized as fresh.
@@ -258,6 +259,56 @@ class StateStore:
                 client_order_id TEXT,
                 details_json TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )""")
+            # M-01 decision traces: one header row per cycle plus one row
+            # per instrument in the market feed. Additive migration; a
+            # database created before this change simply has no trace
+            # rows, which reads back as "not recorded" — never as a
+            # decision. The header pins the commit, the configuration,
+            # and the allowlist in force; each symbol row keeps the raw
+            # snapshot rows so replay needs no re-fetch.
+            db.execute("""CREATE TABLE IF NOT EXISTS decision_traces (
+                cycle_id TEXT PRIMARY KEY,
+                candle_ts INTEGER NOT NULL,
+                bar TEXT NOT NULL,
+                source_sha TEXT NOT NULL,
+                now_ms INTEGER NOT NULL,
+                config_json TEXT NOT NULL,
+                allowlist_version TEXT NOT NULL,
+                allowlist_sha256 TEXT NOT NULL,
+                raw_instruments_json TEXT,
+                raw_tickers_json TEXT,
+                snapshot_manifest_json TEXT,
+                evidence_status TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )""")
+            # F-01/F-06: raw feed snapshot + evidence status on the
+            # header. Additive migration; rows written before this
+            # change read back with an empty snapshot (replay reports
+            # NOT_REPRODUCIBLE) and an evidence status derived from
+            # their source SHA.
+            trace_columns = {row["name"] for row in db.execute(
+                "PRAGMA table_info(decision_traces)")}
+            if "raw_instruments_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN raw_instruments_json TEXT")
+            if "raw_tickers_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN raw_tickers_json TEXT")
+            if "snapshot_manifest_json" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN snapshot_manifest_json TEXT")
+            if "evidence_status" not in trace_columns:
+                db.execute("ALTER TABLE decision_traces ADD COLUMN evidence_status TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS decision_trace_symbols (
+                cycle_id TEXT NOT NULL REFERENCES decision_traces(cycle_id),
+                instrument TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reasons_json TEXT NOT NULL,
+                gates_json TEXT NOT NULL,
+                instrument_json TEXT,
+                ticker_json TEXT,
+                candles_json TEXT,
+                candles_sha256 TEXT,
+                PRIMARY KEY(cycle_id, instrument)
             )""")
             if not pre_existing:
                 # Safety state is created only for a fresh database. A
@@ -1196,6 +1247,136 @@ class StateStore:
                 item["details"] = json.loads(item.pop("details_json"))
                 result.append(item)
             return result
+
+    def store_decision_trace(self, trace: dict[str, Any]) -> None:
+        """Atomically persist one cycle's full decision trace (M-01).
+
+        The header and all symbol rows are written in one transaction:
+        a trace is either complete or absent, never half-stored. Raises
+        on any write failure so the runtime can abort the cycle
+        fail-closed instead of claiming a trace that was never stored.
+        """
+        from .decision_trace import DecisionTrace
+
+        parsed = trace if isinstance(trace, DecisionTrace) else DecisionTrace.from_dict(trace)
+        header = parsed.to_dict()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """INSERT INTO decision_traces(
+                    cycle_id,candle_ts,bar,source_sha,now_ms,config_json,
+                    allowlist_version,allowlist_sha256,raw_instruments_json,
+                    raw_tickers_json,snapshot_manifest_json,evidence_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (parsed.cycle_id, parsed.candle_ts, parsed.bar, parsed.source_sha,
+                 parsed.now_ms, json.dumps(parsed.config, sort_keys=True),
+                 parsed.allowlist_version, parsed.allowlist_sha256,
+                 json.dumps(parsed.raw_instruments, sort_keys=True),
+                 json.dumps(parsed.raw_tickers, sort_keys=True),
+                 json.dumps(parsed.snapshot_manifest, sort_keys=True),
+                 parsed.evidence_status),
+            )
+            for symbol in parsed.symbols:
+                row = symbol.to_dict()
+                db.execute(
+                    """INSERT INTO decision_trace_symbols(
+                        cycle_id,instrument,stage,decision,reasons_json,gates_json,
+                        instrument_json,ticker_json,candles_json,candles_sha256)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (parsed.cycle_id, row["instrument"], row["stage"], row["decision"],
+                     json.dumps(row["reasons"], sort_keys=True),
+                     json.dumps(row["gates"], sort_keys=True),
+                     json.dumps(row["instrument_row"], sort_keys=True)
+                     if row["instrument_row"] is not None else None,
+                     json.dumps(row["ticker_row"], sort_keys=True)
+                     if row["ticker_row"] is not None else None,
+                     json.dumps(row["candles"], sort_keys=True)
+                     if row["candles"] is not None else None,
+                     row["candles_sha256"]),
+                )
+
+    def get_decision_trace(self, cycle_id: str) -> dict[str, Any] | None:
+        """Return one stored trace, or None when nothing was recorded.
+
+        A legacy database (or a cycle that predates tracing) has no rows
+        for the cycle: the caller must treat None as "not recorded",
+        never as a decision. Corrupt stored JSON fails closed.
+        """
+        from .decision_trace import DecisionTrace
+
+        with self._connect() as db:
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"decision_traces", "decision_trace_symbols"}.issubset(tables):
+                return None
+            header = db.execute(
+                "SELECT * FROM decision_traces WHERE cycle_id=?", (cycle_id,)
+            ).fetchone()
+            if header is None:
+                return None
+            rows = db.execute(
+                "SELECT * FROM decision_trace_symbols WHERE cycle_id=? ORDER BY instrument",
+                (cycle_id,),
+            ).fetchall()
+        try:
+            from .decision_trace import SymbolTrace
+
+            symbols = []
+            for row in rows:
+                item = dict(row)
+                symbols.append(SymbolTrace.from_dict({
+                    "instrument": item["instrument"],
+                    "stage": item["stage"],
+                    "decision": item["decision"],
+                    "reasons": json.loads(item["reasons_json"]),
+                    "gates": json.loads(item["gates_json"]),
+                    "instrument_row": json.loads(item["instrument_json"])
+                    if item["instrument_json"] is not None else None,
+                    "ticker_row": json.loads(item["ticker_json"])
+                    if item["ticker_json"] is not None else None,
+                    "candles": json.loads(item["candles_json"])
+                    if item["candles_json"] is not None else None,
+                    "candles_sha256": item["candles_sha256"],
+                }))
+            trace = DecisionTrace(
+                cycle_id=header["cycle_id"],
+                candle_ts=int(header["candle_ts"]),
+                bar=str(header["bar"]),
+                source_sha=str(header["source_sha"]),
+                now_ms=int(header["now_ms"]),
+                config=json.loads(header["config_json"]),
+                allowlist_version=str(header["allowlist_version"]),
+                allowlist_sha256=str(header["allowlist_sha256"]),
+                symbols=symbols,
+                raw_instruments=json.loads(header["raw_instruments_json"])
+                if header["raw_instruments_json"] is not None else [],
+                raw_tickers=json.loads(header["raw_tickers_json"])
+                if header["raw_tickers_json"] is not None else [],
+                # R-01: the manifest is stored as written at cycle time.
+                # A legacy row (column NULL) reads back with no
+                # manifest, so verify flags it incomplete — never as
+                # a manifest that was silently rebuilt from the rows.
+                snapshot_manifest=json.loads(header["snapshot_manifest_json"])
+                if header["snapshot_manifest_json"] is not None else {},
+                evidence_status=str(header["evidence_status"])
+                if header["evidence_status"] is not None else "",
+            )
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValueError("Persisted decision trace is corrupt") from exc
+        return trace.to_dict()
+
+    def list_decision_traces(self) -> list[dict[str, Any]]:
+        """Cycle headers for every stored trace, newest first."""
+        with self._connect() as db:
+            tables = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "decision_traces" not in tables:
+                return []
+            rows = db.execute(
+                """SELECT cycle_id,candle_ts,bar,source_sha,allowlist_version,created_at
+                   FROM decision_traces ORDER BY created_at DESC, cycle_id DESC"""
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def save_order_snapshot(self, client_order_id: str, order: dict) -> dict[str, Any]:
         """Persist cumulative execution facts; reject identity, state and fill regressions."""

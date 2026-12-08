@@ -121,9 +121,11 @@ def test_runtime_builds_candidate_entry_plan_without_authorizing_or_submitting(m
     original = FakePublicClient().get_candles("BTC-USDT", "1H", 100)
     latest_ts = int(original[0][0])
     monkeypatch.setattr(
-        "nebula.runtime.trend_signal",
+        "nebula.runtime.trend_signal_detail",
         lambda candles, fast, slow: SimpleNamespace(
             action="buy", reason="test_buy_signal", candle_ts=latest_ts,
+            ema_fast_last=101.0, ema_slow_last=100.0,
+            ema_fast_prev=99.0, ema_slow_prev=100.0, closed_count=80,
         ),
     )
 
@@ -145,9 +147,11 @@ def test_runtime_does_not_build_candidate_plan_without_explicit_risk_limits(monk
     runtime, _ = _runtime(tmp_path, FakePublicClient())
     latest_ts = int(FakePublicClient().get_candles("BTC-USDT", "1H", 100)[0][0])
     monkeypatch.setattr(
-        "nebula.runtime.trend_signal",
+        "nebula.runtime.trend_signal_detail",
         lambda candles, fast, slow: SimpleNamespace(
             action="buy", reason="test_buy_signal", candle_ts=latest_ts,
+            ema_fast_last=101.0, ema_slow_last=100.0,
+            ema_fast_prev=99.0, ema_slow_prev=100.0, closed_count=80,
         ),
     )
     result = runtime.run_once()
@@ -167,9 +171,11 @@ def test_runtime_blocks_candidate_plan_when_circuit_breaker_halted(monkeypatch, 
     runtime.circuit_breaker = HaltedBreaker()
     latest_ts = int(FakePublicClient().get_candles("BTC-USDT", "1H", 100)[0][0])
     monkeypatch.setattr(
-        "nebula.runtime.trend_signal",
+        "nebula.runtime.trend_signal_detail",
         lambda candles, fast, slow: SimpleNamespace(
             action="buy", reason="test_buy_signal", candle_ts=latest_ts,
+            ema_fast_last=101.0, ema_slow_last=100.0,
+            ema_fast_prev=99.0, ema_slow_prev=100.0, closed_count=80,
         ),
     )
     result = runtime.run_once()
