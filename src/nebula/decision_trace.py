@@ -405,6 +405,15 @@ def check_snapshot_manifest(trace: "DecisionTrace") -> list[dict]:
 # worst-case transport while still requiring the two responses to be
 # one coherent snapshot.
 #
+# PR #34 round 3 (F-10): the record's anomaly metadata is never
+# trusted from the record itself. ``check_feed_completeness``
+# recomputes the six anomaly fields (duplicate ids/rows and
+# unparseable rows, per feed) from the stored raw rows and rejects
+# any field that differs (``feed_anomaly_metadata_mismatch``) before
+# any replay — because a record that hides a duplicate by inflating
+# the unparseable count, with ``feed_sha256`` rebuilt, was internally
+# consistent and passed every earlier check.
+#
 # ``feed_sha256`` is a checksum of the record's own fields only. It
 # proves the record was not partially edited after it was written;
 # it authenticates NOTHING about where the data came from. A
@@ -465,6 +474,17 @@ def _duplicate_ids(rows: list) -> tuple[list[str], int]:
     dup_ids = sorted(i for i, c in counts.items() if c > 1)
     dup_rows = sum(c - 1 for c in counts.values() if c > 1)
     return dup_ids, dup_rows
+
+
+def _unparseable_rows(rows: list) -> int:
+    """Rows carrying no usable instId: not a dict, or the id missing,
+    empty, or not a string. Same predicate ``classify_feed_relations``
+    uses (F-10): the count must be recomputed from the raw rows,
+    never trusted from the record."""
+    return sum(
+        1 for r in rows
+        if not isinstance(r, dict)
+        or not isinstance(r.get("instId"), str) or not r["instId"])
 
 
 def build_feed_completeness(raw_instruments, raw_tickers, *,
@@ -733,6 +753,18 @@ def check_feed_completeness(trace: "DecisionTrace") -> list[dict]:
     (missing symbol = fail-closed); or a SymbolTrace with no declared
     feed instrument. Must run BEFORE the replay comparison: a replay
     of a partial snapshot proves nothing about the real universe.
+
+    F-10: the record's anomaly metadata is NEVER trusted from the
+    record itself — the six anomaly fields (duplicate ids/rows and
+    unparseable rows, per feed) are recomputed from the stored raw
+    rows and compared field by field. ``_feed_record_well_formed``
+    only proves the record is internally consistent (its counts add
+    up and its checksum matches), so a record that hides a duplicate
+    by inflating the unparseable count, with ``feed_sha256`` rebuilt,
+    passed well-formedness AND every stored-vs-record check above.
+    Each field that differs from its recomputed value is one
+    ``feed_anomaly_metadata_mismatch``, so the verdict is
+    NOT_REPRODUCIBLE before any replay.
     """
     record = trace.feed_completeness or {}
     if not record:
@@ -806,6 +838,36 @@ def check_feed_completeness(trace: "DecisionTrace") -> list[dict]:
             "detail": "stored raw tickers hash differs from the "
                       "feed-completeness record",
         })
+    # F-10: recompute the anomaly metadata from the stored raw rows
+    # and compare every field against the record. The checks above
+    # prove the id sets, counts, and hashes match — but none of them
+    # recomputed these six fields, so a record that lies about them
+    # (and rebuilds its checksum) sailed through. One mismatch per
+    # field that differs; stored is the recomputed value, replayed is
+    # the record's declaration.
+    dup_inst_ids, dup_inst_rows = _duplicate_ids(trace.raw_instruments)
+    dup_tick_ids, dup_tick_rows = _duplicate_ids(trace.raw_tickers)
+    recomputed_anomalies = {
+        "duplicate_instrument_ids": dup_inst_ids,
+        "duplicate_ticker_ids": dup_tick_ids,
+        "duplicate_instrument_rows": dup_inst_rows,
+        "duplicate_ticker_rows": dup_tick_rows,
+        "unparseable_instrument_rows":
+            _unparseable_rows(trace.raw_instruments),
+        "unparseable_ticker_rows": _unparseable_rows(trace.raw_tickers),
+    }
+    for field in sorted(recomputed_anomalies):
+        recomputed = recomputed_anomalies[field]
+        if record[field] != recomputed:
+            mismatches.append({
+                "instrument": None,
+                "kind": "feed_anomaly_metadata_mismatch",
+                "stored": recomputed,
+                "replayed": record[field],
+                "detail": f"feed-completeness record field {field!r} "
+                          "does not match the value recomputed from "
+                          "the stored raw rows",
+            })
     trace_ids = {s.instrument for s in trace.symbols}
     declared = set(record["instrument_ids"])
     for inst in sorted(declared - trace_ids):

@@ -1754,6 +1754,126 @@ def test_duplicate_ticker_ids_are_detected_and_rejected(tmp_path):
     assert verdict["evidence_grade"] is False
 
 
+def _dup_feed_trace(tmp_path, *, side):
+    """A cycle run on a feed with one duplicated row (instrument or
+    ticker side). The trace's symbols are built from the duplicated
+    feed itself, so the replay matches — the only thing that can
+    differ is what the record declares about the anomaly."""
+    client = UniverseClient()
+    if side == "instrument":
+        client.instruments.append(dict(client.instruments[0]))
+    else:
+        client.tickers.append(dict(client.tickers[0]))
+    trace, _, _ = _fresh_trace(tmp_path, client)
+    return trace
+
+
+def test_hidden_duplicate_instrument_id_is_recomputed_and_rejected(tmp_path):
+    # F-10 (the red proof): the record's anomaly metadata was never
+    # recomputed from the raw rows. An honest record that declares
+    # the duplicate is rejected as malformed — but a record that
+    # HIDES the duplicate by relabelling it as an unparseable row
+    # (156 unique + 1 unparseable + 0 duplicate = 157 still adds
+    # up), with feed_sha256 rebuilt, was internally consistent and
+    # passed well-formedness AND every stored-vs-record check —
+    # flipping the verdict from NOT_REPRODUCIBLE to REPRODUCIBLE +
+    # FEED_COMPLETE_UNPARSEABLE on the old code. The verifier must
+    # now recompute the six anomaly fields from the raw rows and
+    # reject the lie before any replay.
+    trace = _dup_feed_trace(tmp_path, side="instrument")
+    honest = trace.feed_completeness
+    assert honest["instrument_count"] == 157
+    assert honest["duplicate_instrument_ids"] == ["BTC-USDT"]
+    assert honest["duplicate_instrument_rows"] == 1
+    assert honest["unparseable_instrument_rows"] == 0
+    verdict = verify_trace_integrity(trace)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+    lying = _rehashed(dict(
+        honest,
+        duplicate_instrument_ids=[],
+        duplicate_instrument_rows=0,
+        unparseable_instrument_rows=1))
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = lying
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_anomaly_metadata_mismatch" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+
+def test_hidden_duplicate_ticker_id_is_recomputed_and_rejected(tmp_path):
+    # F-10, ticker side: the same coordinated lie — a duplicated
+    # ticker row hidden as an unparseable ticker row — must be
+    # caught by recomputation from the raw ticker rows.
+    trace = _dup_feed_trace(tmp_path, side="ticker")
+    honest = trace.feed_completeness
+    assert honest["ticker_count"] == 157
+    assert honest["duplicate_ticker_ids"] == ["BTC-USDT"]
+    assert honest["duplicate_ticker_rows"] == 1
+    assert honest["unparseable_ticker_rows"] == 0
+    verdict = verify_trace_integrity(trace)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_completeness_malformed" in _verdict_kinds(verdict)
+
+    lying = _rehashed(dict(
+        honest,
+        duplicate_ticker_ids=[],
+        duplicate_ticker_rows=0,
+        unparseable_ticker_rows=1))
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = lying
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE"
+    assert "feed_anomaly_metadata_mismatch" in _verdict_kinds(verdict)
+    assert verdict["evidence_grade"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("duplicate_instrument_ids", ["BTC-USDT"]),
+    ("duplicate_ticker_ids", ["BTC-USDT"]),
+    ("duplicate_instrument_rows", 1),
+    ("duplicate_ticker_rows", 1),
+    ("unparseable_instrument_rows", 1),
+    ("unparseable_ticker_rows", 1),
+])
+def test_feed_anomaly_metadata_tamper_is_rejected(tmp_path, field, value):
+    # F-10: every anomaly field, changed one at a time with the
+    # checksum rebuilt, must yield NOT_REPRODUCIBLE. These are
+    # regression tests, stated honestly: a single-field change on a
+    # clean feed is mostly caught by well-formedness (the accounting
+    # equation) already — the live hole the recomputation closes is
+    # the coordinated lie in the two hidden-duplicate tests above,
+    # where the lie stays internally consistent.
+    trace, _, _ = _fresh_trace(tmp_path)
+    record = _rehashed(dict(trace.feed_completeness, **{field: value}))
+    tampered = DecisionTrace.from_dict(trace.to_dict())
+    tampered.feed_completeness = record
+    verdict = verify_trace_integrity(tampered)
+    assert verdict["status"] == "NOT_REPRODUCIBLE", field
+    assert verdict["evidence_grade"] is False, field
+
+
+def test_honest_unparseable_feed_has_no_anomaly_mismatch(tmp_path):
+    # F-10, no false positive: a feed with one genuinely unparseable
+    # row, declared honestly, must NOT produce an anomaly mismatch.
+    # The verdict stays REPRODUCIBLE + FEED_COMPLETE_UNPARSEABLE
+    # (evidence False) — the recomputation agrees with the record.
+    client = UniverseClient()
+    client.instruments.append({})
+    trace, _, _ = _fresh_trace(tmp_path, client)
+    record = trace.feed_completeness
+    assert record["instrument_count"] == 157
+    assert record["unparseable_instrument_rows"] == 1
+    assert record["duplicate_instrument_rows"] == 0
+    verdict = verify_trace_integrity(trace)
+    assert verdict["status"] == "REPRODUCIBLE"
+    assert "feed_anomaly_metadata_mismatch" not in _verdict_kinds(verdict)
+    assert verdict["feed_status"] == "FEED_COMPLETE_UNPARSEABLE"
+    assert verdict["evidence_grade"] is False
+
+
 def test_feed_record_count_must_account_for_every_row(tmp_path):
     # M01-34-01: unique ids + unparseable rows + duplicate rows must
     # equal the row count exactly. A record whose count is off by one
