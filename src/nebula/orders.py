@@ -120,6 +120,11 @@ class DemoOrderManager:
                     # when it was approved, so any later order can be traced
                     # to the permission configuration that authorized it.
                     "allowlist_version": ALLOWLIST_VERSION,
+                    # C-03: owning strategy marker for the SMA30
+                    # exit rule; absent/invalid reads as EMA.
+                    "strategy": (approved_plan.get("strategy")
+                                 if approved_plan.get("strategy")
+                                 in {"ema", "bollinger_adx"} else "ema"),
                 }
             except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
                 raise OrderManagerError("Approved risk amount or protective levels are invalid") from exc

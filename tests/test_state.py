@@ -74,6 +74,9 @@ def test_entry_risk_plan_is_persisted_with_single_position_reservation(tmp_path)
         "risk_to_stop_quote": "20",
         # M05-11: the persisted plan carries the allowlist version.
         "allowlist_version": ALLOWLIST_VERSION,
+        # C-03: owning-strategy marker; absent in the input plan
+        # reads as EMA (legacy), never as Bollinger.
+        "strategy": "ema",
     }
 
     restarted = StateStore(str(tmp_path / "risk-plan.db"))

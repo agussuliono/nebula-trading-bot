@@ -468,6 +468,67 @@ class StartupRecovery:
                     + (["spot_borrowings_present"] if account.borrowings_present else []),
                 }
 
+            if protection_status == "canceled" and \
+                    (self.state.list_exit_intents(owner)
+                     or self.state.get_exit_requested(owner) is not None):
+                # C-03 continuation: the SMA30 exit verified-cancelled
+                # the OCO and submitted a linked sell; an interruption
+                # after that point resumes as exit-in-progress instead
+                # of a manual-reconciliation block. C03-05: the same
+                # holds when only the durable exit_requested record
+                # exists (failure after cancel, before sell reserve).
+                # A canceled OCO with NEITHER keeps blocking below.
+                accounting = self.protection.accounting_for_position(owner)
+                if accounting.get("accounting_complete") is not True:
+                    raise StartupRecoveryError(
+                        "SMA exit fill ledger is incomplete")
+                from .reconciliation import DemoAccountReconciler
+                account = DemoAccountReconciler(self.client).snapshot(
+                    entry["instrument"])
+                expected = Decimal(str(accounting["base_inventory_delta"]))
+                actual = account.available_base + account.frozen_base
+                if expected != actual:
+                    raise StartupRecoveryError(
+                        "Local fill ledger and fresh base balance disagree")
+                sell_ids = {
+                    str(row["exchange_order_id"])
+                    for row in self.state.list_exit_intents(owner)
+                    if row.get("exchange_order_id")
+                }
+                child_ids = {
+                    row["exchange_order_id"]
+                    for row in self.state.list_exit_child_orders(owner)
+                }
+                all_regular = self.client.get_pending_orders("SPOT")
+                all_algos = [
+                    *self.client.get_pending_algo_orders("oco"),
+                    *self.client.get_pending_algo_orders("conditional"),
+                ]
+                if any(str(row.get("ordId")) not in sell_ids | child_ids
+                       for row in all_regular):
+                    raise StartupRecoveryError(
+                        "Untracked regular exchange order exists during "
+                        "SMA exit recovery")
+                if all_algos:
+                    raise StartupRecoveryError(
+                        "Untracked algo order exists during SMA exit "
+                        "recovery")
+                self._reject_untracked_other_assets(account.base_currency)
+                return {
+                    "status": "position_reconciled_exit_in_progress",
+                    "entry_authorized": False,
+                    "local_database": local,
+                    "position_client_order_id": owner,
+                    "protection": protection_status,
+                    "account_base_inventory": str(actual),
+                    "accounting_complete": True,
+                    "borrowings_present": account.borrowings_present,
+                    "exchange_writes": 0,
+                    "blockers": ["existing_position_requires_exit_finalization"]
+                    + (["spot_borrowings_present"]
+                       if account.borrowings_present else []),
+                }
+
             raise StartupRecoveryError(
                 f"Protective OCO is not confirmed active or triggered (state={protection_status!r})"
             )

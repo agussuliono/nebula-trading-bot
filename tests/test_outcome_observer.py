@@ -47,6 +47,19 @@ def _open_episode(state):
     return episode
 
 
+
+
+def _seed_canceled_protection(state, owner="NBentry",
+                              instrument="BTC-USDT", size="2"):
+    """C03-04: an independent sell now requires a canceled OCO intent."""
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (owner, instrument, "NBP" + owner, size, "130", "90",
+             "canceled"))
+
 def test_episode_created_once_at_reservation(tmp_path):
     state = StateStore(str(tmp_path / "state.sqlite3"))
     episode = _open_episode(state)
@@ -186,6 +199,7 @@ def test_base_fee_exit_classified_by_net_inventory(tmp_path):
     buy = _fill("111", "1", "buy", "1", "100", "NBentry")
     buy["fee"], buy["feeCcy"] = "-0.01", "BTC"
     assert state.save_fill(buy)
+    _seed_canceled_protection(state, size="1")
     state.reserve_exit_intent("NBexit", "BTC-USDT", 2, "sell", "NBentry", size="0.99")
     state.save_order_snapshot("NBexit", {"ordId": "222", "state": "filled", "sz": "0.99",
                                          "accFillSz": "0.99", "avgPx": "110", "fee": "-0.001", "feeCcy": "USDT"})

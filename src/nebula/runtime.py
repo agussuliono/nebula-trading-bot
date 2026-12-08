@@ -6,6 +6,7 @@ entry plan. It never authorizes or submits an exchange order.
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
@@ -63,6 +64,14 @@ class RuntimePolicy:
     max_candle_age_intervals: int = 2
     max_ticker_age_ms: int = 30_000
     entry_plan_policy: EntryPlanPolicy | None = None
+    # C-02: observed account equity (USDT) for the frozen Lengan C
+    # sizing rule, min(hard cap, 0.5% of equity). The read-only
+    # runtime never reads the account itself; the orchestrator
+    # observes equity on the execute path and injects it here for
+    # one cycle. None means "not observed": a bollinger_adx buy then
+    # gets NO candidate plan (fail-closed) instead of silently
+    # sizing at the hard cap. EMA never reads this field.
+    equity_quote: Decimal | None = None
 
     def __post_init__(self):
         if self.bar not in {"1H", "4H", "1D"}:
@@ -134,6 +143,32 @@ class RuntimePolicy:
             raise ValueError("candle age intervals and ticker age must be positive, with ticker age no greater than MAX_TICKER_AGE_MS")
         if self.entry_plan_policy is not None and not isinstance(self.entry_plan_policy, EntryPlanPolicy):
             raise ValueError("entry_plan_policy must be an EntryPlanPolicy or None")
+        if self.entry_plan_policy is not None:
+            # Hardening (reaudit-3 suggestion): the strategy and the
+            # entry-plan stop mode are one frozen pairing. EMA sizes
+            # from ATR; Lengan C sizes from fixed percentages. The
+            # opposite pairing was previously constructible
+            # programmatically and only failed later as a trace-era
+            # contradiction — reject it at construction instead.
+            stop_mode = self.entry_plan_policy.stop_mode
+            if self.strategy == "ema" and stop_mode == "fixed_pct":
+                raise ValueError(
+                    "ema strategy must not use a fixed_pct entry plan "
+                    "(fixed_pct is the frozen Lengan C sizing mode)")
+            if self.strategy == "bollinger_adx" and stop_mode != "fixed_pct":
+                raise ValueError(
+                    "bollinger_adx requires a fixed_pct entry plan "
+                    "(frozen 2% stop / 6% target preregistration)")
+        if self.equity_quote is not None:
+            try:
+                equity = Decimal(str(self.equity_quote))
+            except (InvalidOperation, TypeError, ValueError) as exc:
+                raise ValueError("equity_quote must be a decimal") from exc
+            if isinstance(self.equity_quote, bool) or not equity.is_finite() \
+                    or equity <= 0:
+                raise ValueError(
+                    "equity_quote must be finite and positive when given")
+            object.__setattr__(self, "equity_quote", equity)
 
 
 class RuntimeErrorSafe(RuntimeError):
@@ -190,6 +225,13 @@ class ReadOnlyRuntime:
     def _candidate_plan(self, *, instrument_row, ticker, candles, signal, now_ms):
         if self.policy.entry_plan_policy is None:
             return None, "disabled_not_configured"
+        if self.policy.strategy == "bollinger_adx" \
+                and self.policy.equity_quote is None:
+            # C-02 fail-closed: without an observed equity the frozen
+            # 0.5%-of-equity cap cannot bind, and sizing at the hard
+            # cap instead would silently run a different experiment
+            # than the preregistration. No plan, explicit reason.
+            return None, "rejected:equity_unavailable_fail_closed"
         try:
             spec = SpotInstrument.from_okx(instrument_row)
             ask = ticker.get("askPx")
@@ -199,7 +241,16 @@ class ReadOnlyRuntime:
                 candles=candles, signal=signal, entry_price=ask,
                 instrument=spec, policy=self.policy.entry_plan_policy,
                 now_ms=now_ms, bar_ms=self.BAR_MS[self.policy.bar],
+                # EMA sizing is unchanged: equity only ever caps the
+                # Lengan C fixed-percentage plan.
+                equity_quote=(self.policy.equity_quote
+                              if self.policy.strategy == "bollinger_adx"
+                              else None),
             )
+            # C-03: bind the plan to its owning strategy so the
+            # persisted risk plan can mark the position for the
+            # SMA30 exit rule (legacy plans without it read as EMA).
+            plan = {**plan, "strategy": self.policy.strategy}
             return plan, "candidate_only_not_authorized"
         except Exception as exc:
             return None, "rejected:" + type(exc).__name__
@@ -518,6 +569,23 @@ class ReadOnlyRuntime:
                         "signal_computed", False, False, None, COMPARISON_BOOL,
                         "signal has no candle timestamp")])
                     continue
+                if self.policy.strategy == "bollinger_adx" \
+                        and signal.action == "buy":
+                    # C-02: pin the equity the sizing cap used (or
+                    # its absence, which refuses the plan) into the
+                    # trace, so the decision is auditable and a
+                    # tampered config equity disagrees with the gate.
+                    equity = self.policy.equity_quote
+                    self._merge_gates(symbol, [GateResult(
+                        "equity_cap", None,
+                        {"equity_quote": (None if equity is None
+                                          else format(equity, "f")),
+                         "equity_cap_applied": equity is not None},
+                        None, COMPARISON_INFO,
+                        "0.5% of observed equity caps Lengan C sizing"
+                        if equity is not None else
+                        "no observed equity: candidate plan refused "
+                        "fail-closed (C-02)")])
                 is_new = self._persist_signal(candidate.inst_id, signal.candle_ts,
                                               signal.action, signal.reason)
                 blocked_reason = None

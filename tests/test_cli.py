@@ -130,8 +130,10 @@ def test_orchestrate_cli_passes_explicit_demo_execution_choice(
     monkeypatch.setattr("nebula.cli.Settings.from_env", private_settings)
 
     class FakeOrchestrator:
-        def __init__(self, client, state, settings, *, bar):
+        def __init__(self, client, state, settings, *, bar,
+                     strategy="ema"):
             calls["bar"] = bar
+            calls["strategy"] = strategy
 
         def run_once(self, *, execute):
             calls["execute"] = execute
@@ -143,7 +145,7 @@ def test_orchestrate_cli_passes_explicit_demo_execution_choice(
 
     main()
 
-    assert calls == {"bar": "1H", "execute": expected}
+    assert calls == {"bar": "1H", "strategy": "ema", "execute": expected}
     assert settings_sources == (["private"] if expected else ["public"])
     assert '"status": "test"' in capsys.readouterr().out
 

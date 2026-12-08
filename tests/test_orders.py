@@ -55,6 +55,19 @@ def submit(manager, cid="NB123", candle_ts=123):
                                 price="50000", client_order_id=cid, candle_ts=candle_ts)
 
 
+
+
+def _seed_canceled_protection(state, owner="NBentry",
+                              instrument="BTC-USDT", size="2"):
+    """C03-04: an independent sell now requires a canceled OCO intent."""
+    with state._connect() as db:
+        db.execute(
+            "INSERT INTO protection_intents(entry_client_order_id,"
+            "instrument,algo_client_order_id,filled_size,take_profit,"
+            "stop_loss,status) VALUES(?,?,?,?,?,?,?)",
+            (owner, instrument, "NBP" + owner, size, "130", "90",
+             "canceled"))
+
 def test_submit_reserves_and_persists_ack(tmp_path):
     client = FakeClient()
     manager = setup(tmp_path, client)
@@ -200,6 +213,7 @@ def test_sell_is_linked_to_locked_position(tmp_path):
     manager = setup(tmp_path, client)
     submit(manager, "NBENTRY3")
     _record_entry_fill(manager, "NBENTRY3")
+    _seed_canceled_protection(manager.state, owner="NBENTRY3", size="0.01")
     result = manager.submit_limit(inst_id="BTC-USDT", side="sell", size="0.01", price="51000",
                                   client_order_id="NBEXIT3", candle_ts=126,
                                   position_client_order_id="NBENTRY3")
@@ -585,6 +599,7 @@ def test_second_unresolved_sell_exit_is_blocked_for_single_position(tmp_path):
     manager = setup(tmp_path, client)
     submit(manager, "NBEXITLOCK")
     _record_entry_fill(manager, "NBEXITLOCK")
+    _seed_canceled_protection(manager.state, owner="NBEXITLOCK", size="0.01")
     first = manager.submit_limit(
         inst_id="BTC-USDT", side="sell", size="0.01", price="51000",
         client_order_id="NBEXITLOCK1", candle_ts=127,
