@@ -457,6 +457,197 @@ class DemoProtectionManager:
                 "base_balance": str(base_balance), "has_open_orders": snapshot.has_open_orders,
                 "daily_risk": breaker_result}
 
+    def cancel_oco_for_exit(self, entry_client_order_id: str) -> dict:
+        """Cancel the protective OCO so an SMA30 exit can sell (C-03).
+
+        Fail-closed sequence: the algo must first be verified live
+        on the exchange, the cancel is submitted, and the algo must
+        then be verified canceled by a fresh lookup before this
+        returns success. Any ambiguity raises and the caller must
+        NOT sell — an unverified cancel may mean the OCO is still
+        protecting (sell would double-exit) or already gone
+        (position unprotected; the durable intent + event record
+        that state for recovery instead of guessing).
+        """
+        intent = self.state.get_protection_intent(entry_client_order_id)
+        if not intent:
+            raise ProtectionManagerError("No durable OCO intent exists")
+        if intent["status"] == "canceled":
+            return {"status": "canceled", "already_canceled": True}
+        if intent["status"] != "active":
+            raise ProtectionManagerError(
+                f"OCO is {intent['status']}; refusing SMA exit cancel")
+        algo_client_id = intent["algo_client_order_id"]
+
+        def lookup():
+            rows = self.client.get_algo_order(algo_client_id)
+            return next((row for row in rows
+                         if row.get("algoClOrdId") == algo_client_id), None)
+
+        try:
+            row = lookup()
+        except Exception as exc:
+            raise ProtectionManagerError(
+                "OCO lookup failed before SMA exit cancel; "
+                "position remains protected and locked") from exc
+        if row is None or row.get("state") not in {"live", "pause"}:
+            raise ProtectionManagerError(
+                "OCO is not verified live before SMA exit cancel; "
+                f"exchange state={None if row is None else row.get('state')!r}")
+        algo_id = str(row.get("algoId") or intent.get("exchange_algo_id") or "")
+        if not algo_id.isdigit():
+            raise ProtectionManagerError(
+                "Exchange algo ID is missing; refusing blind OCO cancel")
+        self.state.record_event("sma_exit_oco_cancel_requested",
+                                entry_client_order_id,
+                                {"instrument": intent["instrument"]})
+        cancel_error = None
+        try:
+            self.client.cancel_algo_order(
+                inst_id=intent["instrument"], algo_id=algo_id)
+        except SafetyError as exc:
+            raise ProtectionManagerError(
+                "OCO cancel is blocked by the Demo order safety gate"
+            ) from exc
+        except Exception as exc:
+            # A cancel can race with a trigger or time out after
+            # exchange acceptance; the fresh lookup decides.
+            cancel_error = exc
+        try:
+            row = lookup()
+        except Exception as exc:
+            self.state.record_event(
+                "sma_exit_oco_cancel_ambiguous", entry_client_order_id,
+                {"cancel_error_type": type(cancel_error).__name__
+                 if cancel_error else None,
+                 "lookup_error_type": type(exc).__name__})
+            raise ProtectionManagerError(
+                "OCO cancel outcome is not confirmed; do not sell, "
+                "keep position locked and reconcile again") from exc
+        if row is None or row.get("state") != "canceled":
+            self.state.record_event(
+                "sma_exit_oco_cancel_not_confirmed",
+                entry_client_order_id,
+                {"exchange_state": None if row is None
+                 else row.get("state")})
+            raise ProtectionManagerError(
+                "OCO is not verified canceled after cancel request; "
+                "do not sell")
+        updated = self.state.update_protection_intent(
+            entry_client_order_id, "canceled", exchange_algo_id=algo_id)
+        self.state.record_event("sma_exit_oco_canceled",
+                                entry_client_order_id,
+                                {"instrument": intent["instrument"]})
+        return {**updated, "already_canceled": False}
+
+    def position_inventory(self, entry_client_order_id: str) -> Decimal:
+        """Net base inventory from the reconciled fill ledger."""
+        self.sync_entry_fills(entry_client_order_id)
+        return self.state.position_net_inventory(entry_client_order_id)
+
+    def accounting_for_position(self, entry_client_order_id: str) -> dict:
+        """Round-trip accounting over entry + linked exit fills.
+
+        Mirrors reconcile_exit_children for the SMA30 exit, whose
+        sell is a regular linked intent rather than an OCO child:
+        ingest every fill, then let round_trip_accounting decide
+        completeness/flatness. Read-only; never releases the lock.
+        """
+        from .accounting import round_trip_accounting
+        entry = self.state.get_intent(entry_client_order_id)
+        if not entry:
+            raise ProtectionManagerError("Persisted entry intent is required")
+        instrument = entry["instrument"]
+        order_ids = []
+        entry_snapshot = self.state.get_order_snapshot(entry_client_order_id)
+        entry_order_id = (entry_snapshot or {}).get("exchange_order_id") \
+            or entry.get("exchange_order_id")
+        if entry_order_id:
+            self._ingest_order_fills(instrument, str(entry_order_id))
+            order_ids.append(str(entry_order_id))
+        for sell in self.state.list_exit_intents(entry_client_order_id):
+            sell_order_id = sell.get("exchange_order_id")
+            if sell_order_id:
+                self._ingest_order_fills(instrument, str(sell_order_id))
+                order_ids.append(str(sell_order_id))
+        for child in self.state.list_exit_child_orders(entry_client_order_id):
+            child_id = child["exchange_order_id"]
+            self._ingest_order_fills(instrument, child_id)
+            if child_id not in order_ids:
+                order_ids.append(child_id)
+        ledger = self.state.list_fills(instrument, order_ids)
+        return round_trip_accounting(ledger, instrument=instrument)
+
+    def cancel_exit_remainder_and_reconcile(self, exit_client_order_id: str) -> dict:
+        """Cancel any live SMA-exit sell remainder; verify terminal.
+
+        Same pattern as cancel_entry_remainder_and_reconcile, for a
+        sell intent: a cancel acknowledgement is not a terminal
+        state, and ambiguity raises with the lock retained.
+        """
+        intent = self.state.get_intent(exit_client_order_id)
+        if not intent or intent["side"] != "sell":
+            raise ProtectionManagerError("A known Spot sell exit is required")
+        snapshot = self.state.get_order_snapshot(exit_client_order_id)
+        if snapshot is None:
+            raise ProtectionManagerError(
+                "Exit must be reconciled before cancellation")
+        current = snapshot["exchange_state"]
+        if current in ENTRY_TERMINAL:
+            return {"status": current,
+                    "filled_size": snapshot["cumulative_fill_size"]}
+        if current not in {"live", "partially_filled"}:
+            raise ProtectionManagerError(
+                f"Cannot safely cancel exit in state {current!r}")
+        order_id = snapshot.get("exchange_order_id") \
+            or intent.get("exchange_order_id")
+        if not order_id or not str(order_id).isdigit():
+            raise ProtectionManagerError(
+                "Exchange order ID is missing; refusing blind cancellation")
+        cancel_error = None
+        try:
+            self.client.cancel_order(inst_id=intent["instrument"],
+                                     order_id=str(order_id))
+        except SafetyError as exc:
+            raise ProtectionManagerError(
+                "Exit cancellation is blocked by the Demo order "
+                "safety gate") from exc
+        except Exception as exc:
+            cancel_error = exc
+        try:
+            rows = self.client.get_order(intent["instrument"],
+                                         exit_client_order_id)
+        except Exception as exc:
+            self.state.record_event(
+                "sma_exit_cancel_ambiguous", exit_client_order_id,
+                {"cancel_error_type": type(cancel_error).__name__
+                 if cancel_error else None,
+                 "lookup_error_type": type(exc).__name__})
+            raise ProtectionManagerError(
+                "Exit cancel outcome is not confirmed; keep position "
+                "locked and reconcile again") from exc
+        order = next((row for row in rows
+                      if row.get("clOrdId") == exit_client_order_id), None)
+        if order is None:
+            raise ProtectionManagerError(
+                "Exit order missing after cancel acknowledgement; "
+                "do not assume canceled")
+        new_snapshot = self.state.save_order_snapshot(
+            exit_client_order_id, order)
+        state = str(order.get("state", "unknown"))
+        if state not in ENTRY_TERMINAL:
+            self.state.update_intent(exit_client_order_id, state,
+                                     order.get("ordId"))
+            return {"status": "cancel_pending", "exchange_state": state,
+                    "filled_size": new_snapshot["cumulative_fill_size"]}
+        self.state.update_intent(exit_client_order_id, state,
+                                 order.get("ordId"))
+        self.state.record_event("sma_exit_cancel_finalized",
+                                exit_client_order_id,
+                                {"exchange_state": state})
+        return {"status": state,
+                "filled_size": new_snapshot["cumulative_fill_size"]}
+
     def submit_reserved(self, entry_client_order_id: str) -> dict:
         intent = self.state.get_protection_intent(entry_client_order_id)
         if not intent:

@@ -532,6 +532,11 @@ class StateStore:
                 # in force at approval, so the order stays traceable to
                 # the permission configuration that authorized it.
                 "allowlist_version": ALLOWLIST_VERSION,
+                # C-03: owning strategy marker (legacy plans without
+                # it read as EMA and are never SMA-exited).
+                "strategy": (risk_plan.get("strategy")
+                             if risk_plan.get("strategy")
+                             in {"ema", "bollinger_adx"} else "ema"),
             }, sort_keys=True, separators=(",", ":"))
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -755,7 +760,12 @@ class StateStore:
                 "SELECT status FROM protection_intents WHERE entry_client_order_id=?",
                 (position_client_order_id,),
             ).fetchone()
-            if protection:
+            if protection and protection["status"] != "canceled":
+                # C-03: the SMA30 exit cancels the OCO first and only
+                # then sells; a verified-canceled protection intent
+                # is the one state where an independent sell is the
+                # intended next step. Every other state (active,
+                # triggered, unknown, failed) still blocks it.
                 raise RuntimeError(
                     "Independent sell order is blocked while a durable OCO protection intent exists"
                 )
@@ -778,6 +788,29 @@ class StateStore:
             db.execute("INSERT INTO intents(client_order_id,instrument,candle_ts,side,status,position_client_order_id,allowlist_version) VALUES(?,?,?,?,'reserved',?,?)",
                        (client_order_id, instrument, candle_ts, side, position_client_order_id, ALLOWLIST_VERSION))
             return True
+
+    def position_net_inventory(self, position_client_order_id: str):
+        """Reconciled net base inventory for the locked position.
+
+        Public wrapper over the same fail-closed reconciliation the
+        exit-intent reservation uses, so the SMA30 exit sizes its
+        sell from exactly the inventory the state boundary will
+        accept — never from a second, weaker calculation.
+        """
+        lock = self.get_position_lock()
+        if not lock or lock["owner_client_order_id"] != position_client_order_id:
+            raise RuntimeError("Position does not own the active lock")
+        with self._connect() as db:
+            return self._net_inventory(
+                db, position_client_order_id, lock["instrument"])
+
+    def list_exit_intents(self, position_client_order_id: str) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM intents WHERE position_client_order_id=? "
+                "AND side='sell' ORDER BY created_at, client_order_id",
+                (position_client_order_id,)).fetchall()
+            return [dict(row) for row in rows]
 
     def get_position_lock(self) -> dict[str, Any] | None:
         with self._connect() as db:

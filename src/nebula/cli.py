@@ -199,16 +199,21 @@ def main():
     args = parser.parse_args()
     if args.execute_demo and args.command != "orchestrate-once":
         parser.error("--execute-demo is only valid with orchestrate-once")
-    # C-04: Lengan C is frozen to the read-only analyze/preflight
-    # paths on 4H bars. Every other command (orchestrate-once above
-    # all, which never reads --strategy and would silently run EMA)
-    # and every other bar is rejected before any state, settings, or
-    # client is touched. The ema default is unchanged everywhere.
+    # C-04 + C-02/C-03 wiring: Lengan C is frozen to 4H bars on
+    # the analyze/preflight paths and — now that equity wiring and
+    # the SMA30 exit are connected — orchestrate-once. Every other
+    # command and every other bar is rejected before any state,
+    # settings, or client is touched. Orchestrate still requires
+    # the explicit --execute-demo flag for any order, shadow mode
+    # performs no private reads (so a shadow Bollinger buy gets no
+    # candidate plan, fail-closed), and activation stays NO-GO.
+    # The ema default is unchanged everywhere.
     if args.strategy == "bollinger_adx":
-        if args.command not in {"analyze-once", "preflight-once"}:
+        if args.command not in {"analyze-once", "preflight-once",
+                                "orchestrate-once"}:
             parser.error(
                 "--strategy bollinger_adx is only valid with "
-                "analyze-once or preflight-once")
+                "analyze-once, preflight-once, or orchestrate-once")
         if args.bar != "4H":
             parser.error(
                 "--strategy bollinger_adx requires --bar 4H "
@@ -374,6 +379,7 @@ def main():
         state = StateStore(args.db)
         orchestrator = ExecutionOrchestrator(
             client, state, settings, bar=args.bar,
+            strategy=args.strategy,
         )
         try:
             report = orchestrator.run_once(execute=args.execute_demo)

@@ -1059,7 +1059,7 @@ _STRATEGY_DEFAULTS = {
 #: any symbol proves the cycle ran the new strategy, whatever the
 #: config claims.
 _BOLLINGER_ERA_GATES = {"bollinger_adx_signal", "signal_candle_traded",
-                        "lengan_c_pair"}
+                        "lengan_c_pair", "equity_cap"}
 
 
 def policy_config(policy) -> dict:
@@ -1086,6 +1086,10 @@ def policy_config(policy) -> dict:
         "max_candle_age_intervals": policy.max_candle_age_intervals,
         "max_ticker_age_ms": policy.max_ticker_age_ms,
         "entry_plan_policy": None if entry_plan is None else str(entry_plan),
+        # C-02: the observed equity the Lengan C sizing cap used
+        # (None = not observed; a bollinger buy then has no plan).
+        "equity_quote": (None if getattr(policy, "equity_quote", None)
+                         is None else format(policy.equity_quote, "f")),
     }
 
 
@@ -1237,6 +1241,14 @@ def verify_metrics(trace: DecisionTrace) -> dict:
         if pair_gate is not None:
             check(symbol.instrument, "lengan_c_pair", pair_gate.value,
                   symbol.instrument in LENGAN_C_PAIRS)
+        # C-02: the equity-cap record must agree with the config's
+        # pinned equity — tampering either one alone disagrees.
+        equity_gate = symbol.gate("equity_cap")
+        if equity_gate is not None:
+            config_equity = trace.config.get("equity_quote")
+            check(symbol.instrument, "equity_cap", equity_gate.value,
+                  {"equity_quote": config_equity,
+                   "equity_cap_applied": config_equity is not None})
         # F-02: verify the candle snapshot hash before trusting any
         # metric derived from the candles.
         vol_available = symbol.gate("volatility_available")
@@ -1427,6 +1439,7 @@ _GATE_SCHEMA = {
     "volatility": {COMPARISON_RANGE: ("number", "pair")},
     "ema_signal": {COMPARISON_INFO: ("dict?", None)},
     "bollinger_adx_signal": {COMPARISON_INFO: ("dict?", None)},
+    "equity_cap": {COMPARISON_INFO: ("dict?", None)},
     "signal_computed": {COMPARISON_BOOL: ("bool", None)},
 }
 
@@ -1622,6 +1635,12 @@ def _validate_gate_dependencies(symbol: SymbolTrace) -> list[dict]:
             and not _passed("volatility"):
         add("bollinger_adx_signal", "bollinger_adx_signal recorded "
                                      "without a passing volatility gate")
+    # C-02: the equity-cap record only exists behind a Bollinger buy
+    # signal; without that gate it is foreign evidence.
+    if symbol.gate("equity_cap") is not None \
+            and symbol.gate("bollinger_adx_signal") is None:
+        add("equity_cap", "equity_cap recorded without a "
+                          "bollinger_adx_signal gate")
     fresh = symbol.gate("candle_fresh")
     if fresh is not None and fresh.passed is True \
             and symbol.gate("closed_candles") is None:
@@ -1660,6 +1679,7 @@ _ANALYSIS_GATES = _UNIVERSE_GATES | {
 _RANKED_GATES = _ANALYSIS_GATES | {
     "duplicate_candidate", "candidate_well_formed", "volatility",
     "ema_signal", "bollinger_adx_signal", "signal_computed",
+    "equity_cap",
 }
 _STAGE_GATES = {
     "prefilter": _PREFILTER_GATES,
@@ -1809,6 +1829,25 @@ def check_gate_completeness(trace: DecisionTrace) -> list[dict]:
                     "kind": "unexpected_gate_value",
                     "gate": "signal_computed", "stage": symbol.stage,
                     "detail": "signal_computed is only ever recorded on failure",
+                })
+            # C-02: a ranked Bollinger buy must pin the equity its
+            # sizing cap used (or its absence, which refuses the
+            # plan); any other symbol never records the gate.
+            signal_gate = symbol.gate("bollinger_adx_signal")
+            is_bollinger_buy = (
+                trace.config.get("strategy") == "bollinger_adx"
+                and signal_gate is not None
+                and isinstance(signal_gate.value, dict)
+                and signal_gate.value.get("action") == "buy")
+            if is_bollinger_buy:
+                required.add("equity_cap")
+            elif "equity_cap" in present:
+                mismatches.append({
+                    "instrument": symbol.instrument,
+                    "kind": "unexpected_gate",
+                    "gate": "equity_cap", "stage": symbol.stage,
+                    "detail": "equity_cap is only evaluated for a "
+                              "ranked bollinger_adx buy signal",
                 })
         for name in sorted(required - present):
             mismatches.append({
@@ -2029,6 +2068,19 @@ def _policy_from_config(config: dict):
     kwargs = {key: config[key] for key in fields}
     for key, default in strategy_defaults.items():
         kwargs[key] = config.get(key, default)
+    # C-02: equity_quote is optional only for traces written before
+    # the equity wiring (absent reads as "not observed"); a present
+    # value must parse as a positive finite decimal — RuntimePolicy
+    # validation rejects anything else instead of defaulting it.
+    equity_raw = config.get("equity_quote")
+    if equity_raw is not None:
+        from decimal import Decimal, InvalidOperation
+        try:
+            kwargs["equity_quote"] = Decimal(str(equity_raw))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"trace config equity_quote is invalid: {equity_raw!r}"
+            ) from exc
     return RuntimePolicy(entry_plan_policy=None, **kwargs)
 
 
@@ -2304,6 +2356,21 @@ def replay_pipeline(*, instruments, tickers, candles, policy, now_ms,
                     "signal_computed", False, False, None, COMPARISON_BOOL,
                     "signal has no candle timestamp")])
                 continue
+            if policy.strategy == "bollinger_adx" \
+                    and signal.action == "buy":
+                # C-02 mirror: the equity pinned in the config is
+                # what the sizing cap used (or its absence).
+                equity = policy.equity_quote
+                merge_gates(symbol, [GateResult(
+                    "equity_cap", None,
+                    {"equity_quote": (None if equity is None
+                                      else format(equity, "f")),
+                     "equity_cap_applied": equity is not None},
+                    None, COMPARISON_INFO,
+                    "0.5% of observed equity caps Lengan C sizing"
+                    if equity is not None else
+                    "no observed equity: candidate plan refused "
+                    "fail-closed (C-02)")])
         except Exception as exc:
             symbol = trace_symbol(candidate.inst_id)
             if not any(g.gate == "signal_computed" for g in symbol.gates):
@@ -2483,6 +2550,12 @@ def compare_decisions(trace: DecisionTrace, replayed: DecisionTrace) -> dict:
     if "config_schema_version" not in trace.config:
         compared_config.pop("config_schema_version", None)
         replayed_config.pop("config_schema_version", None)
+    # C-02: same normalisation for equity_quote — traces written
+    # before the equity wiring carry no such field, and its absence
+    # is not a decision difference; a stored value compares exactly.
+    if "equity_quote" not in trace.config:
+        compared_config.pop("equity_quote", None)
+        replayed_config.pop("equity_quote", None)
     if compared_config != replayed_config:
         differing = sorted(
             key for key in set(compared_config) | set(replayed_config)

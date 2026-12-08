@@ -461,14 +461,14 @@ class BollingerFakeClient:
 
 def _bollinger_runtime(tmp_path, client, *, name="runtime.sqlite3",
                        strategy="bollinger_adx", entry_plan_policy=None,
-                       source_sha=SOURCE_SHA):
+                       source_sha=SOURCE_SHA, equity_quote=None):
     state = StateStore(str(tmp_path / name))
     policy = RuntimePolicy(
         bar="4H", strategy=strategy, candle_limit=100,
         max_symbols_to_analyze=5, min_quote_volume=1_000_000,
         max_spread_pct=.5, min_volatility_pct=.1, max_volatility_pct=5,
         min_listing_age_days=30, min_data_points=51,
-        entry_plan_policy=entry_plan_policy)
+        entry_plan_policy=entry_plan_policy, equity_quote=equity_quote)
     clock = lambda: datetime.fromtimestamp(NOW_MS // 1000, tz=timezone.utc)
     return ReadOnlyRuntime(client, state, policy=policy, clock=clock,
                            source_sha=source_sha), state
@@ -489,9 +489,12 @@ def _fixed_pct_entry_policy():
 
 
 def test_runtime_bollinger_adx_signals_only_from_lengan_c(tmp_path):
+    # C-02: a Bollinger candidate plan requires observed equity;
+    # large equity leaves the 175 hard cap binding as before.
     runtime, state = _bollinger_runtime(
         tmp_path, BollingerFakeClient(),
-        entry_plan_policy=_fixed_pct_entry_policy())
+        entry_plan_policy=_fixed_pct_entry_policy(),
+        equity_quote=Decimal("1000000"))
     result = runtime.run_once()
     assert result["mode"] == "read_only_analysis"
     assert result["eligible_count"] == 2
@@ -556,9 +559,12 @@ def test_runtime_bollinger_adx_is_deterministic(tmp_path):
 
 
 def test_trace_replay_reproduces_bollinger_adx_cycle(tmp_path):
+    # C-02: a Bollinger candidate plan requires observed equity;
+    # large equity leaves the 175 hard cap binding as before.
     runtime, state = _bollinger_runtime(
         tmp_path, BollingerFakeClient(),
-        entry_plan_policy=_fixed_pct_entry_policy())
+        entry_plan_policy=_fixed_pct_entry_policy(),
+        equity_quote=Decimal("1000000"))
     result = runtime.run_once()
     trace = _stored_trace(state, result)
     verdict = verify_trace_integrity(trace, expected_source_sha=SOURCE_SHA)

@@ -167,10 +167,9 @@ def _run_cli(monkeypatch, argv):
 
 
 @pytest.mark.parametrize("argv", [
-    ["nebula", "orchestrate-once", "--strategy", "bollinger_adx",
-     "--bar", "4H"],
-    ["nebula", "orchestrate-once", "--strategy", "bollinger_adx",
-     "--bar", "4H", "--execute-demo"],
+    # C-02/C-03 wiring: orchestrate-once bollinger_adx on 4H is now
+    # a legal combination (covered in test_lengan_c_demo_wiring);
+    # every other command/bar stays rejected.
     ["nebula", "backtest", "--strategy", "bollinger_adx", "--bar", "4H",
      "--data", "x.csv"],
     ["nebula", "verify-demo-once", "--strategy", "bollinger_adx",
