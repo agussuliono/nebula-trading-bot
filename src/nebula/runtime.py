@@ -237,8 +237,24 @@ class ReadOnlyRuntime:
             ask = ticker.get("askPx")
             if ask in (None, ""):
                 raise ValueError("fresh ticker ask price is missing")
+            ask_sz = ticker.get("askSz")
+            if ask_sz in (None, "") or float(ask_sz) <= 0:
+                raise ValueError("fresh ticker ask depth is missing or nonpositive")
+            # Limit-price buffer: plan at ask plus the slippage band,
+            # tick-rounded down so it never exceeds the band, so normal drift between planning and
+            # portfolio authorization stays inside the band instead
+            # of rejecting a fresh signal. Risk sizing uses this
+            # higher price, so the buffer never understates risk.
+            if self.policy.strategy != "bollinger_adx":
+                # Lengan C keeps the frozen 2%/6% levels from the raw
+                # ask; only the EMA plan gets the drift buffer.
+                from decimal import Decimal, ROUND_DOWN
+                ask_dec = Decimal(str(ask))
+                buffered = ask_dec * (Decimal("1") + self.policy.entry_plan_policy.slippage_bps / Decimal("10000"))
+                ask = str((buffered / spec.tick_size).to_integral_value(rounding=ROUND_DOWN) * spec.tick_size)
             plan = build_entry_plan(
                 candles=candles, signal=signal, entry_price=ask,
+                ask_depth_qty=ticker.get("askSz"),
                 instrument=spec, policy=self.policy.entry_plan_policy,
                 now_ms=now_ms, bar_ms=self.BAR_MS[self.policy.bar],
                 # EMA sizing is unchanged: equity only ever caps the

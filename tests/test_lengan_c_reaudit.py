@@ -94,7 +94,7 @@ def test_fixed_pct_reward_risk_effective_after_tick_rounding():
     entry = Decimal(plan["entry_price"])
     stop = Decimal(plan["stop_loss"])
     size = Decimal(plan["size"])
-    risk_per_unit = (entry * Decimal("1.001")
+    risk_per_unit = (entry * Decimal("1.002")
                      - stop * Decimal("0.999") * Decimal("0.999"))
     assert Decimal(plan["risk_to_stop_quote"]) == size * risk_per_unit
     assert Decimal(plan["risk_to_stop_quote"]) <= Decimal("50")

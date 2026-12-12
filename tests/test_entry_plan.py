@@ -115,3 +115,20 @@ def test_rejects_plan_whose_size_is_below_minimum():
 def test_policy_rejects_invalid_parameters(kwargs):
     with pytest.raises((ValueError, EntryPlanError)):
         _policy(**kwargs)
+
+
+def test_depth_cap_limits_size_to_half_top_of_book():
+    plan = _build(ask_depth_qty="0.1")
+    assert plan["depth_capped"] is True
+    assert Decimal(plan["size"]) <= Decimal("0.05")
+    assert Decimal(plan["risk_to_stop_quote"]) <= Decimal("10")
+
+
+def test_depth_cap_rejects_nonpositive_depth():
+    with pytest.raises(EntryPlanError):
+        _build(ask_depth_qty="0")
+
+
+def test_depth_cap_below_min_size_fails_closed():
+    with pytest.raises(EntryPlanError):
+        _build(ask_depth_qty="0.001")

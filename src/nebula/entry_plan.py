@@ -85,7 +85,7 @@ def _ceil_step(value: Decimal, step: Decimal) -> Decimal:
 
 def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInstrument,
                      policy: EntryPlanPolicy, now_ms: int, bar_ms: int,
-                     equity_quote=None) -> dict:
+                     equity_quote=None, ask_depth_qty=None) -> dict:
     """Build a long Spot plan from the exact latest confirmed buy candle.
 
     Two stop modes: ``atr`` (the original ATR-based stop/target) and
@@ -204,14 +204,27 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
 
     fee_rate = policy.fee_bps / Decimal("10000")
     slippage_rate = policy.slippage_bps / Decimal("10000")
-    entry_cash_per_unit = price * (Decimal("1") + fee_rate)
+    entry_cash_per_unit = price * (Decimal("1") + fee_rate + slippage_rate)
     stop_proceeds_per_unit = stop * (Decimal("1") - slippage_rate) * (Decimal("1") - fee_rate)
     risk_per_unit = entry_cash_per_unit - stop_proceeds_per_unit
     if risk_per_unit <= 0:
         raise EntryPlanError("Fee/slippage-adjusted stop risk is invalid")
     risk_limited_qty = risk_budget_effective / risk_per_unit
     notional_limited_qty = policy.max_notional_quote / price
-    quantity = _floor_step(min(risk_limited_qty, notional_limited_qty), instrument.lot_size)
+    depth_capped = False
+    qty_cap = min(risk_limited_qty, notional_limited_qty)
+    if ask_depth_qty is not None:
+        depth = _decimal(ask_depth_qty, "ask depth quantity")
+        if depth <= 0:
+            raise EntryPlanError("ask depth quantity must be positive")
+        # Use at most half the top-of-book ask depth so the plan can
+        # pass the portfolio depth gate even if depth thins before
+        # authorization; never size up beyond risk/notional caps.
+        depth_cap = depth * Decimal("0.5")
+        if depth_cap < qty_cap:
+            qty_cap = depth_cap
+            depth_capped = True
+    quantity = _floor_step(qty_cap, instrument.lot_size)
     if quantity < instrument.min_size:
         raise EntryPlanError("Risk and notional limits produce size below minSz")
     notional = quantity * price
@@ -248,5 +261,6 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
         "risk_to_stop_quote": format(risk_quote, "f"),
         "fee_bps_assumption": format(policy.fee_bps, "f"),
         "slippage_bps_assumption": format(policy.slippage_bps, "f"),
+        "depth_capped": depth_capped,
         "orders_submitted": 0,
     }
