@@ -237,6 +237,9 @@ class ReadOnlyRuntime:
             ask = ticker.get("askPx")
             if ask in (None, ""):
                 raise ValueError("fresh ticker ask price is missing")
+            ask_sz = ticker.get("askSz")
+            if ask_sz in (None, "") or float(ask_sz) <= 0:
+                raise ValueError("fresh ticker ask depth is missing or nonpositive")
             # Limit-price buffer: plan at ask plus the slippage band,
             # tick-rounded up, so normal drift between planning and
             # portfolio authorization stays inside the band instead

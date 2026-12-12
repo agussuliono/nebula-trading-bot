@@ -127,3 +127,8 @@ def test_depth_cap_limits_size_to_half_top_of_book():
 def test_depth_cap_rejects_nonpositive_depth():
     with pytest.raises(EntryPlanError):
         _build(ask_depth_qty="0")
+
+
+def test_depth_cap_below_min_size_fails_closed():
+    with pytest.raises(EntryPlanError):
+        _build(ask_depth_qty="0.001")
