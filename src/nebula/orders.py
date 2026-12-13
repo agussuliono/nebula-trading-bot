@@ -281,10 +281,15 @@ class DemoOrderManager:
             balance_zero = False
             try:
                 from decimal import Decimal
-                for account in self.client.get_balance() or []:
-                    for detail in account.get("details", []) or []:
-                        if detail.get("ccy") == base:
-                            balance_zero = Decimal(str(detail.get("eq", "0"))) == 0
+                accounts = self.client.get_balance() or []
+                if accounts:
+                    # OKX omits zero-balance currencies from details; absent
+                    # detail in a successful balance read means zero.
+                    balance_zero = True
+                    for account in accounts:
+                        for detail in account.get("details", []) or []:
+                            if detail.get("ccy") == base:
+                                balance_zero = Decimal(str(detail.get("eq", "0"))) == 0
             except Exception:
                 balance_zero = False
             if exchange_not_found and balance_zero and intent["side"] == "buy" and not known_order_id:
