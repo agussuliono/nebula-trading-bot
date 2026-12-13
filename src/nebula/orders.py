@@ -231,6 +231,7 @@ class DemoOrderManager:
             )
             return self.state.get_intent(client_order_id)
         known_order_id = str(intent.get("exchange_order_id") or "")
+        exchange_not_found = False
         try:
             # Once an exchange ordId is known, query by that immutable ID.
             # OKX documents that querying by clOrdId returns only the latest
@@ -239,6 +240,18 @@ class DemoOrderManager:
                 result = self.client.get_order_by_id(intent["instrument"], known_order_id)
             else:
                 result = self.client.get_order(intent["instrument"], client_order_id)
+        except OkxError as exc:
+            if str(getattr(exc, "error_code", "") or "") != "51603":
+                self.state.record_event("reconcile_error", client_order_id,
+                                        {"error_type": type(exc).__name__,
+                                         "error_code": str(getattr(exc, "error_code", "") or "")})
+                raise OrderManagerError("Order reconciliation failed; intent remains blocked") from exc
+            # OKX 51603: order does not exist. Definitive only combined with
+            # empty pending list and zero base-asset balance below.
+            result = []
+            exchange_not_found = True
+            self.state.record_event("order_not_found_on_exchange", client_order_id,
+                                    {"error_code": "51603"})
         except Exception as exc:
             self.state.record_event("reconcile_error", client_order_id,
                                     {"error_type": type(exc).__name__})
@@ -261,6 +274,25 @@ class DemoOrderManager:
             ), None)
 
         if order is None:
+            # Close only with triple evidence: exchange says order does not
+            # exist (51603 recorded above or empty result), pending list has
+            # no match, and base-asset balance is exactly zero.
+            base = intent["instrument"].split("-")[0]
+            balance_zero = False
+            try:
+                from decimal import Decimal
+                for account in self.client.get_balance() or []:
+                    for detail in account.get("details", []) or []:
+                        if detail.get("ccy") == base:
+                            balance_zero = Decimal(str(detail.get("eq", "0"))) == 0
+            except Exception:
+                balance_zero = False
+            if exchange_not_found and balance_zero and intent["side"] == "buy" and not known_order_id:
+                self.state.update_intent(client_order_id, "rejected")
+                self.state.release_rejected_entry_lock(client_order_id)
+                self.state.record_event("order_absent_closed_rejected", client_order_id,
+                                        {"pending_match": False, "base_balance_zero": True})
+                return self.state.get_intent(client_order_id)
             self.state.update_intent(client_order_id, "submission_unknown")
             self.state.record_event("order_not_found_still_blocked", client_order_id)
             return self.state.get_intent(client_order_id)
