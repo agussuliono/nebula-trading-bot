@@ -640,3 +640,32 @@ def test_independent_sell_exit_is_blocked_when_oco_protection_exists(tmp_path):
         )
 
     assert client.place_calls == 1  # only the entry; OCO is managed separately
+
+
+def test_reconcile_closes_absent_order_with_triple_evidence(tmp_path):
+    client = FakeClient(error=OkxError("network"))
+    manager = setup(tmp_path, client)
+    with pytest.raises(OkxError):
+        submit(manager)
+    assert manager.state.get_intent("NB123")["status"] == "submission_unknown"
+    def missing(inst_id, cid):
+        raise OkxError("order does not exist", error_code="51603")
+    client.get_order = missing
+    client.get_balance = lambda: [{"details": [{"ccy": "BTC", "eq": "0"}]}]
+    result = manager.reconcile("NB123")
+    assert result["status"] == "rejected"
+    assert manager.state.get_position_lock() is None
+
+
+def test_reconcile_absent_order_stays_blocked_with_balance(tmp_path):
+    client = FakeClient(error=OkxError("network"))
+    manager = setup(tmp_path, client)
+    with pytest.raises(OkxError):
+        submit(manager)
+    def missing(inst_id, cid):
+        raise OkxError("order does not exist", error_code="51603")
+    client.get_order = missing
+    client.get_balance = lambda: [{"details": [{"ccy": "BTC", "eq": "0.5"}]}]
+    result = manager.reconcile("NB123")
+    assert result["status"] == "submission_unknown"
+    assert manager.state.get_position_lock() is not None
