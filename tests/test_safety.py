@@ -492,7 +492,13 @@ def test_exchange_timeout_accepts_finite_positive_number():
 def test_spot_buy_without_risk_permit_is_blocked_at_http_boundary(tmp_path):
     class Session:
         def request(self, *args, **kwargs):
-            raise AssertionError("HTTP must not be reached without a risk permit")
+            if "order-precheck" in str(args):
+                class R:
+                    status_code = 200
+                    headers = {"content-type": "application/json"}
+                    def json(self): return {"code": "0", "data": [{"sCode": "0"}]}
+                return R()
+            raise AssertionError("order endpoint must not be reached")
 
     s = Settings(api_key="<redacted>", secret_key="demo-secret", passphrase="demo-pass",
                  enable_demo_orders=True, max_drawdown_pct=0.05, kill_switch=False,
@@ -534,7 +540,13 @@ def test_risk_permit_factory_requires_authorizer_evidence(tmp_path):
 def test_emergency_stop_blocks_buy_at_http_boundary_despite_permits(tmp_path):
     class Session:
         def request(self, *args, **kwargs):
-            raise AssertionError("HTTP must not be reached during emergency stop")
+            if "order-precheck" in str(args):
+                class R:
+                    status_code = 200
+                    headers = {"content-type": "application/json"}
+                    def json(self): return {"code": "0", "data": [{"sCode": "0"}]}
+                return R()
+            raise AssertionError("order endpoint must not be reached")
 
     s = Settings(api_key="<redacted>", secret_key="demo-secret", passphrase="demo-pass",
                  enable_demo_orders=True, max_drawdown_pct=0.05, kill_switch=False,

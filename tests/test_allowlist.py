@@ -380,8 +380,9 @@ def test_adapter_allows_allowlisted_asset():
     # A sell is used so the test exercises the allowlist pass-through
     # without needing the one-shot startup/risk permits that guard buys.
     from nebula.exchange import OkxDemoClient
-    session = _RecordingSession(_Response(
-        {"code": "0", "msg": "", "data": [{"ordId": "123", "sCode": "0"}]}))
+    session = _RecordingSession(
+        _Response({"code": "0", "msg": "", "data": [{"sCode": "0"}]}),
+        _Response({"code": "0", "msg": "", "data": [{"ordId": "123", "sCode": "0"}]}))
     client = OkxDemoClient(_enabled_settings(), session=session)
     client.get_spot_instrument = lambda inst_id: {
         "instType": "SPOT", "instId": inst_id, "baseCcy": "BTC",
@@ -392,7 +393,7 @@ def test_adapter_allows_allowlisted_asset():
         inst_id="BTC-USDT", side="sell", size="0.01", price="50000",
         client_order_id="NB123")
     assert result[0]["ordId"] == "123"
-    assert len(session.calls) == 1
+    assert len(session.calls) == 2  # precheck + order
 
 
 # --- Audit log --------------------------------------------------------------
