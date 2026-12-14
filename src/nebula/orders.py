@@ -193,7 +193,9 @@ class DemoOrderManager:
             if side == "buy" and status == "rejected":
                 self.state.release_rejected_entry_lock(client_order_id)
             self.state.record_event("order_submission_error", client_order_id,
-                                    {"classification": status, "error_type": type(exc).__name__})
+                                    {"classification": status, "error_type": type(exc).__name__,
+                                     "error_code": str(getattr(exc, "error_code", "") or ""),
+                                     "status_code": getattr(exc, "status_code", None)})
             raise
         except Exception as exc:
             self.state.update_intent(client_order_id, "submission_unknown")
@@ -244,7 +246,8 @@ class DemoOrderManager:
             if str(getattr(exc, "error_code", "") or "") != "51603":
                 self.state.record_event("reconcile_error", client_order_id,
                                         {"error_type": type(exc).__name__,
-                                         "error_code": str(getattr(exc, "error_code", "") or "")})
+                                         "error_code": str(getattr(exc, "error_code", "") or ""),
+                                         "status_code": getattr(exc, "status_code", None)})
                 raise OrderManagerError("Order reconciliation failed; intent remains blocked") from exc
             # OKX 51603: order does not exist. Definitive only combined with
             # empty pending list and zero base-asset balance below.
