@@ -392,7 +392,7 @@ def test_adapter_allows_allowlisted_asset():
         inst_id="BTC-USDT", side="sell", size="0.01", price="50000",
         client_order_id="NB123")
     assert result[0]["ordId"] == "123"
-    assert len(session.calls) == 1
+    assert len(session.calls) == 2  # precheck + order
 
 
 # --- Audit log --------------------------------------------------------------

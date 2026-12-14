@@ -300,6 +300,7 @@ class OkxDemoClient:
     }
     _PRIVATE_WRITES = {
         ("POST", "/api/v5/trade/order"),
+        ("POST", "/api/v5/trade/order-precheck"),
         ("POST", "/api/v5/trade/order-algo"),
         ("POST", "/api/v5/trade/cancel-order"),
         ("POST", "/api/v5/trade/cancel-algos"),
@@ -986,6 +987,15 @@ class OkxDemoClient:
             "ordType": "limit", "sz": validated_size, "px": validated_price,
             "clOrdId": client_order_id,
         }
+        # Precheck first: definitive rejection is readable without placing
+        # an order. Precheck failure never submits.
+        precheck_payload = {k: v for k, v in payload.items() if k != "clOrdId"}
+        precheck = self.request("POST", "/api/v5/trade/order-precheck",
+                                payload=precheck_payload, private=True)
+        if precheck and str(precheck[0].get("sCode", "0")) != "0":
+            raise OkxError(
+                f"OKX order rejected {precheck[0].get('sCode')}: "
+                f"{precheck[0].get('sMsg', '')} (precheck)")
         # No retry here. A timeout can occur after exchange acceptance.
         result = self.request("POST", "/api/v5/trade/order", payload=payload, private=True)
         if result and result[0].get("sCode", "0") != "0":
