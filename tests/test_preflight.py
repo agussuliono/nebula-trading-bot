@@ -339,4 +339,5 @@ def test_redaction_strips_entry_ask_values_from_blocker_strings():
     redacted = _redact_financials(
         {"reason": "band:entry=101.2:ask=101:diff_bps=19.80"})
     assert "101.2" not in redacted["reason"]
+    assert "ask=101:" not in redacted["reason"]
     assert "diff_bps=19.80" in redacted["reason"]
