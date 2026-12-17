@@ -263,7 +263,7 @@ def test_planned_entry_must_have_stop_below_entry_and_target_above():
      "planned_entry_ticker_missing"),
     (None, {"ts": str(NOW - 60_000)}, "planned_entry_ticker_stale_or_invalid"),
     (None, {"bidPx": "100.6", "askPx": "101"}, "planned_entry_spread_exceeds_limit"),
-    ({"instrument": "AAA-USDT", "size": "1", "entry_price": "100.9",
+    ({"instrument": "AAA-USDT", "size": "1", "entry_price": "100.8",
       "stop_loss": "95", "take_profit": "115"}, None,
      "planned_entry_price_outside_ask_slippage_band"),
     (None, {"askSz": "0.5"}, "planned_entry_exceeds_top_of_book_ask_depth"),
@@ -277,7 +277,7 @@ def test_planned_entry_blockers_name_the_specific_revalidation_failure(
         planned_entry, ticker_overrides, blocker):
     data = _flat_planned_data(planned_entry, ticker_overrides)
     report = _engine().evaluate(**data, now_ms=NOW)
-    assert blocker in report["blockers"]
+    assert any(b == blocker or b.startswith(blocker + ":") for b in report["blockers"])
     assert "planned_entry_invalid:PortfolioError" not in report["blockers"]
     assert report["planned_entry"] is None
     assert report["entry_allowed"] is False
@@ -574,3 +574,28 @@ def test_required_daily_account_pnl_missing_blocks_new_entry():
     assert report["daily_account_pnl_quote"] is None
     assert "daily_account_pnl_baseline_missing" in report["blockers"]
     assert report["entry_allowed"] is False
+
+
+@pytest.mark.parametrize(("entry", "allowed"), [
+    ("100.95", True),    # ask fell within 0.1%: entry above ask
+    ("101.05", True),    # ask rose within 0.1%: entry below ask
+    ("101.2", False),    # beyond +0.1%
+    ("100.8", False),    # beyond -0.1%
+])
+def test_planned_entry_slippage_band_is_symmetric(entry, allowed):
+    data = _flat_planned_data({
+        "instrument": "AAA-USDT", "size": "1", "entry_price": entry,
+        "stop_loss": "95", "take_profit": "115",
+    })
+    report = _engine().evaluate(**data, now_ms=NOW)
+    band_blockers = [b for b in report["blockers"]
+                     if b.startswith("planned_entry_price_outside_ask_slippage_band")]
+    assert (not band_blockers) is allowed
+    if not allowed:
+        assert ":entry=" in band_blockers[0] and ":ask=" in band_blockers[0]
+        assert ":diff_bps=" in band_blockers[0]
+
+
+def test_slippage_policy_capped_at_ten_bps():
+    with pytest.raises(ValueError):
+        PortfolioPolicy(slippage_bps=Decimal("20"))
