@@ -65,6 +65,8 @@ class PortfolioPolicy:
             object.__setattr__(self, name, _d(getattr(self, name), name))
         if self.max_spread_pct <= 0:
             raise ValueError("max_spread_pct must be positive")
+        if self.slippage_bps > Decimal("10"):
+            raise ValueError("slippage_bps must not exceed 10 bps")
         if self.fee_bps + self.slippage_bps >= Decimal("10000"):
             raise ValueError("combined fee and slippage assumptions must be below 10000 bps")
         if (self.max_daily_loss_quote > 0 and self.max_position_risk_quote > 0

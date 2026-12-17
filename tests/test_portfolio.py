@@ -594,3 +594,8 @@ def test_planned_entry_slippage_band_is_symmetric(entry, allowed):
     if not allowed:
         assert ":entry=" in band_blockers[0] and ":ask=" in band_blockers[0]
         assert ":diff_bps=" in band_blockers[0]
+
+
+def test_slippage_policy_capped_at_ten_bps():
+    with pytest.raises(ValueError):
+        PortfolioPolicy(slippage_bps=Decimal("20"))

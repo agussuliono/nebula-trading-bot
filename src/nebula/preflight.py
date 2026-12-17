@@ -1,5 +1,7 @@
 """Read-only orchestration from a market candidate to portfolio risk preflight."""
 
+import re
+
 from .entry_plan import EntryPlanPolicy
 from .risk_authorizer import CandidateRiskPreflight, PortfolioRiskAuthorizer
 from .runtime import ReadOnlyRuntime, RuntimePolicy
@@ -71,6 +73,10 @@ def _redact_financials(value):
         }
     if isinstance(value, list):
         return [_redact_financials(item) for item in value]
+    if isinstance(value, str):
+        # Blocker details carry entry/ask for local logs; public
+        # reports keep only the bps difference.
+        return re.sub(r":(entry|ask)=[^:]+", r":\1=redacted", value)
     return value
 
 
@@ -171,6 +177,8 @@ def run_read_only_preflight(client, state_store, settings, *,
             if signal.get("signal") == "buy"
             and signal.get("instrument") in TEST_CYCLE_INSTRUMENTS
             and isinstance(signal.get("candidate_entry_plan"), dict)
+            and signal["candidate_entry_plan"].get("instrument")
+            == signal.get("instrument")
         ),
         None,
     )

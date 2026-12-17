@@ -317,3 +317,26 @@ def test_preflight_non_test_cycle_buy_only_is_no_candidate(monkeypatch, tmp_path
         clock_ms=lambda: NOW_MS,
     )
     assert report["status"] == "no_candidate"
+
+
+def test_preflight_rejects_plan_instrument_mismatch(monkeypatch, tmp_path):
+    class MismatchRuntime(FakeRuntime):
+        def run_once(self):
+            signal = _buy_signal("ETH-USDT")
+            signal["candidate_entry_plan"]["instrument"] = "XRP-USDT"
+            return {"signals": [signal]}
+
+    monkeypatch.setattr("nebula.preflight.ReadOnlyRuntime", MismatchRuntime)
+    report = run_read_only_preflight(
+        ReadOnlySnapshotClient(), StateStore(str(tmp_path / "mismatch.sqlite3")),
+        settings_read_only(), bar="1H", entry_plan_policy=policy(),
+        clock_ms=lambda: NOW_MS,
+    )
+    assert report["status"] == "no_candidate"
+
+
+def test_redaction_strips_entry_ask_values_from_blocker_strings():
+    redacted = _redact_financials(
+        {"reason": "band:entry=101.2:ask=101:diff_bps=19.80"})
+    assert "101.2" not in redacted["reason"]
+    assert "diff_bps=19.80" in redacted["reason"]
