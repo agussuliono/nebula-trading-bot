@@ -30,7 +30,7 @@ class ReadOnlySnapshotClient:
     def get_spot_instrument(self, inst_id):
         self.calls.append("instrument_rules")
         return {
-            "instType": "SPOT", "instId": inst_id, "baseCcy": "AAA",
+            "instType": "SPOT", "instId": inst_id, "baseCcy": "BTC",
             "quoteCcy": "USDT", "tickSz": "0.1", "lotSz": "0.001",
             "minSz": "0.001", "state": "live",
         }
@@ -56,7 +56,7 @@ class ReadOnlySnapshotClient:
     def get_tickers(self):
         self.calls.append("tickers")
         return [{
-            "instId": "AAA-USDT", "bidPx": "99.95", "askPx": "100",
+            "instId": "BTC-USDT", "bidPx": "99.95", "askPx": "100",
             "bidSz": "100", "askSz": "100", "ts": str(NOW_MS),
         }]
 
@@ -88,7 +88,7 @@ def settings_read_only():
 
 def plan():
     return {
-        "instrument": "AAA-USDT",
+        "instrument": "BTC-USDT",
         "signal_action": "buy",
         "candle_closed": True,
         "candle_ts": CANDLE_TS,
@@ -166,7 +166,7 @@ def test_preflight_orchestrator_approves_candidate_without_exchange_writes(
                 "orders_enabled": False,
                 "order_submission_attempts": 0,
                 "signals": [{
-                    "instrument": "AAA-USDT",
+                    "instrument": "BTC-USDT",
                     "signal": "buy",
                     "candidate_entry_plan": plan(),
                 }],
@@ -207,11 +207,11 @@ def test_preflight_orchestrator_approves_candidate_without_exchange_writes(
 def test_redaction_removes_nested_sensitive_fields_but_keeps_status():
     report = {
         "status": "approved",
-        "selected_instrument": "AAA-USDT",
+        "selected_instrument": "BTC-USDT",
         "risk_preflight": {
             "execution": "not_submitted_preflight_only",
             "candidate": {
-                "instrument": "AAA-USDT", "size": "0.1",
+                "instrument": "BTC-USDT", "size": "0.1",
                 "entry_price": "100", "stop_loss": "90",
             },
             "account_equity_usdt": "1000",
@@ -226,7 +226,7 @@ def test_redaction_removes_nested_sensitive_fields_but_keeps_status():
         },
         "market_analysis": {
             "signals": [{
-                "instrument": "AAA-USDT",
+                "instrument": "BTC-USDT",
                 "candidate_entry_plan": {"entry_price": "100", "stop_loss": "90"},
                 "account_id": "demo-account",
                 "uid": "demo-uid",
@@ -239,7 +239,7 @@ def test_redaction_removes_nested_sensitive_fields_but_keeps_status():
     serialized = json.dumps(redacted, indent=2, sort_keys=True)
 
     assert redacted["status"] == "approved"
-    assert redacted["selected_instrument"] == "AAA-USDT"
+    assert redacted["selected_instrument"] == "BTC-USDT"
     assert redacted["risk_preflight"]["execution"] == "not_submitted_preflight_only"
     for sensitive in (
         "account_equity_usdt", "available_usdt", "projected_daily_pnl",
@@ -264,7 +264,7 @@ def test_preflight_orchestrator_uses_selected_four_hour_candle_interval(
                 "orders_enabled": False,
                 "order_submission_attempts": 0,
                 "signals": [{
-                    "instrument": "AAA-USDT",
+                    "instrument": "BTC-USDT",
                     "signal": "buy",
                     "candidate_entry_plan": candidate,
                 }],
@@ -281,3 +281,39 @@ def test_preflight_orchestrator_uses_selected_four_hour_candle_interval(
 
     assert report["status"] == "approved"
     assert report["order_submission_attempts"] == 0
+
+
+def _buy_signal(instrument):
+    candidate = plan()
+    candidate["instrument"] = instrument
+    return {"instrument": instrument, "signal": "buy",
+            "candidate_entry_plan": candidate}
+
+
+def test_preflight_skips_non_test_cycle_buy_before_eth(monkeypatch, tmp_path):
+    class MixedRuntime(FakeRuntime):
+        def run_once(self):
+            return {"signals": [_buy_signal("XRP-USDT"),
+                                _buy_signal("ETH-USDT")]}
+
+    monkeypatch.setattr("nebula.preflight.ReadOnlyRuntime", MixedRuntime)
+    report = run_read_only_preflight(
+        ReadOnlySnapshotClient(), StateStore(str(tmp_path / "mixed.sqlite3")),
+        settings_read_only(), bar="1H", entry_plan_policy=policy(),
+        clock_ms=lambda: NOW_MS,
+    )
+    assert report["selected_instrument"] == "ETH-USDT"
+
+
+def test_preflight_non_test_cycle_buy_only_is_no_candidate(monkeypatch, tmp_path):
+    class XrpRuntime(FakeRuntime):
+        def run_once(self):
+            return {"signals": [_buy_signal("XRP-USDT")]}
+
+    monkeypatch.setattr("nebula.preflight.ReadOnlyRuntime", XrpRuntime)
+    report = run_read_only_preflight(
+        ReadOnlySnapshotClient(), StateStore(str(tmp_path / "xrp.sqlite3")),
+        settings_read_only(), bar="1H", entry_plan_policy=policy(),
+        clock_ms=lambda: NOW_MS,
+    )
+    assert report["status"] == "no_candidate"

@@ -9,7 +9,7 @@ from nebula.state import StateStore
 
 def candidate_report():
     plan = {
-        "instrument": "AAA-USDT", "signal_action": "buy",
+        "instrument": "BTC-USDT", "signal_action": "buy",
         "candle_closed": True, "candle_ts": 1_799_996_400_000,
         "size": "1.0", "entry_price": "99.1",
         "stop_loss": "97.0", "take_profit": "103.3",
@@ -19,7 +19,7 @@ def candidate_report():
         "mode": "read_only_analysis", "orders_enabled": False,
         "order_submission_attempts": 0,
         "signals": [{
-            "instrument": "AAA-USDT", "signal": "buy", "blocked_reason": None,
+            "instrument": "BTC-USDT", "signal": "buy", "blocked_reason": None,
             "candidate_entry_plan": plan,
         }],
     }
@@ -323,3 +323,17 @@ def test_triggered_exit_that_is_not_flat_keeps_position_locked(tmp_path):
     assert result["status"] == "existing_position_not_yet_flat"
     assert result["position_lock_retained"] is True
     assert result["order_submission_attempts"] == 0
+
+
+def test_candidate_selection_skips_non_test_cycle_buy(tmp_path):
+    orchestrator = ExecutionOrchestrator.__new__(ExecutionOrchestrator)
+    xrp = candidate_report()["signals"][0]
+    xrp = {**xrp, "instrument": "XRP-USDT",
+           "candidate_entry_plan": {**xrp["candidate_entry_plan"],
+                                    "instrument": "XRP-USDT"}}
+    eth = candidate_report()["signals"][0]
+    eth = {**eth, "instrument": "ETH-USDT",
+           "candidate_entry_plan": {**eth["candidate_entry_plan"],
+                                    "instrument": "ETH-USDT"}}
+    assert orchestrator._candidate({"signals": [xrp, eth]})["instrument"] == "ETH-USDT"
+    assert orchestrator._candidate({"signals": [xrp]}) is None

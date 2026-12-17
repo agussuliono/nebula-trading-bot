@@ -427,11 +427,18 @@ class PortfolioRiskEngine:
                 # The candidate price was built from an earlier public ticker.
                 # Bound its drift against the latest ask so an old limit price
                 # cannot authorize an entry after the market has moved materially.
-                max_acceptable_buy_price = ask_px * (
-                    Decimal("1") + self.policy.slippage_bps / Decimal("10000")
-                )
-                if entry_px < ask_px or entry_px > max_acceptable_buy_price:
-                    raise PlannedEntryError("planned_entry_price_outside_ask_slippage_band")
+                # Symmetric band (Mas 2026-12-17): the plan price is
+                # ask+slippage at scan time, so a one-sided band
+                # rejected on any small ask drop. Accept drift up to
+                # slippage_bps either way; beyond that still reject.
+                band = self.policy.slippage_bps / Decimal("10000")
+                if entry_px < ask_px * (Decimal("1") - band) or \
+                        entry_px > ask_px * (Decimal("1") + band):
+                    diff_bps = (entry_px - ask_px) / ask_px * Decimal("10000")
+                    raise PlannedEntryError(
+                        "planned_entry_price_outside_ask_slippage_band"
+                        f":entry={entry_px}:ask={ask_px}"
+                        f":diff_bps={diff_bps.quantize(Decimal('0.01'))}")
                 if ask_size < planned_qty:
                     raise PlannedEntryError("planned_entry_exceeds_top_of_book_ask_depth")
                 entry_value = planned_qty * entry_px

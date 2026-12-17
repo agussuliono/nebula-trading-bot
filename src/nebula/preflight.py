@@ -4,6 +4,11 @@ from .entry_plan import EntryPlanPolicy
 from .risk_authorizer import CandidateRiskPreflight, PortfolioRiskAuthorizer
 from .runtime import ReadOnlyRuntime, RuntimePolicy
 
+# M-02/M-03 test-cycle restriction (Mas 2026-12-14): until a fill is
+# proven, candidate selection may only pick BTC or ETH. Other buy
+# signals are ignored here even when ranked first.
+TEST_CYCLE_INSTRUMENTS = frozenset({"BTC-USDT", "ETH-USDT"})
+
 _FINANCIAL_FIELDS = {
     "account_equity_usdt",
     "available_usdt",
@@ -164,6 +169,7 @@ def run_read_only_preflight(client, state_store, settings, *,
         (
             signal for signal in analysis.get("signals", [])
             if signal.get("signal") == "buy"
+            and signal.get("instrument") in TEST_CYCLE_INSTRUMENTS
             and isinstance(signal.get("candidate_entry_plan"), dict)
         ),
         None,

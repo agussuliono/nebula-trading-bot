@@ -22,6 +22,10 @@ from .runtime import ReadOnlyRuntime, RuntimePolicy
 # to zero) and never extends the positive-age freshness bound.
 EXIT_TICKER_CLOCK_SKEW_TOLERANCE_MS = 2_000
 
+# Same M-02/M-03 test-cycle restriction as preflight: forward-test
+# candidate selection may only pick BTC or ETH until a fill is proven.
+TEST_CYCLE_INSTRUMENTS = frozenset({"BTC-USDT", "ETH-USDT"})
+
 
 class ExecutionOrchestrationError(RuntimeError):
     pass
@@ -110,6 +114,7 @@ class ExecutionOrchestrator:
     def _candidate(self, scan: dict):
         for item in scan.get("signals", []):
             if (item.get("signal") == "buy" and item.get("blocked_reason") is None
+                    and item.get("instrument") in TEST_CYCLE_INSTRUMENTS
                     and isinstance(item.get("candidate_entry_plan"), dict)):
                 plan = item["candidate_entry_plan"]
                 if (plan.get("signal_action") == "buy"
