@@ -143,6 +143,41 @@ def test_runtime_builds_candidate_entry_plan_without_authorizing_or_submitting(m
     assert any(e["event_type"] == "runtime_cycle_completed" for e in state.list_events())
 
 
+def test_candidate_plan_price_is_scan_ask_without_slippage_buffer(monkeypatch, tmp_path):
+    # Regression for 2026-12-23 ETH preflight: the plan price used
+    # to be ask + slippage_bps, spending the whole portfolio drift
+    # band before authorization. It must be the scan ask exactly,
+    # while sizing still records the 10 bps slippage assumption.
+    class Ask100Client(FakePublicClient):
+        def get_tickers(self):
+            self.calls.append("tickers")
+            return [{"instId": "BTC-USDT", "bidPx": "99.9", "askPx": "100",
+                     "volCcy24h": "5000000", "bidSz": "100", "askSz": "100",
+                     "ts": "1799999999000", "last": "99.95"}]
+
+    policy = EntryPlanPolicy(
+        risk_budget_quote=Decimal("10"), max_notional_quote=Decimal("1000"),
+        atr_period=14, stop_atr_multiple=Decimal("2"), reward_risk=Decimal("2"),
+        fee_bps=Decimal("10"), slippage_bps=Decimal("10"),
+    )
+    runtime, _ = _runtime(tmp_path, Ask100Client(), entry_plan_policy=policy)
+    latest_ts = int(FakePublicClient().get_candles("BTC-USDT", "1H", 100)[0][0])
+    monkeypatch.setattr(
+        "nebula.runtime.trend_signal_detail",
+        lambda candles, fast, slow: SimpleNamespace(
+            action="buy", reason="test_buy_signal", candle_ts=latest_ts,
+            ema_fast_last=101.0, ema_slow_last=100.0,
+            ema_fast_prev=99.0, ema_slow_prev=100.0, closed_count=80,
+        ),
+    )
+    result = runtime.run_once()
+    plan = result["signals"][0]["candidate_entry_plan"]
+    assert plan is not None
+    assert Decimal(plan["entry_price"]) == Decimal("100")
+    assert plan["slippage_bps_assumption"] == "10"
+    assert result["order_submission_attempts"] == 0
+
+
 def test_runtime_does_not_build_candidate_plan_without_explicit_risk_limits(monkeypatch, tmp_path):
     runtime, _ = _runtime(tmp_path, FakePublicClient())
     latest_ts = int(FakePublicClient().get_candles("BTC-USDT", "1H", 100)[0][0])
