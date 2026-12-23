@@ -669,3 +669,39 @@ def test_reconcile_absent_order_stays_blocked_with_balance(tmp_path):
     result = manager.reconcile("NB123")
     assert result["status"] == "submission_unknown"
     assert manager.state.get_position_lock() is not None
+
+
+def test_unfilled_limit_when_ask_rises_rests_without_repricing(tmp_path):
+    # Audit PR #47 round 1: the plan price is now the scan ask with
+    # no +10 bps buffer, so if the ask rises after submission the
+    # limit simply does not fill. The manager must not reprice,
+    # chase, or resubmit: the order rests live at the planned price,
+    # the position slot stays locked, and a duplicate submission
+    # with the same client order id is refused.
+    client = FakeClient(order=[{
+        "ordId": "123",
+        "clOrdId": "NBUNFILLED",
+        "state": "live",
+        "sz": "0.010",
+        "accFillSz": "0",
+        "avgPx": "",
+        "fee": "0",
+        "feeCcy": "USDT",
+    }])
+    manager = setup(tmp_path, client)
+
+    submit(manager, "NBUNFILLED")
+    assert client.place_calls == 1
+    assert client.last_order["price"] == "50000"
+
+    result = manager.reconcile("NBUNFILLED")
+    assert result["status"] == "live"
+    assert manager.state.get_order_snapshot(
+        "NBUNFILLED")["cumulative_fill_size"] == "0"
+    assert manager.state.get_position_lock() is not None
+    # Reconciling again still submits nothing new.
+    assert manager.reconcile("NBUNFILLED")["status"] == "live"
+    assert client.place_calls == 1
+    with pytest.raises(OrderManagerError, match="Duplicate"):
+        submit(manager, "NBUNFILLED")
+    assert client.place_calls == 1
