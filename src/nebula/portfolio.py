@@ -430,8 +430,7 @@ class PortfolioRiskEngine:
                 # Bound its drift against the latest ask so an old limit price
                 # cannot authorize an entry after the market has moved materially.
                 # Symmetric band (Mas 2026-12-17): the plan price is
-                # ask+slippage at scan time, so a one-sided band
-                # rejected on any small ask drop. Accept drift up to
+                # the scan ask with no buffer, so accept drift up to
                 # slippage_bps either way; beyond that still reject.
                 band = self.policy.slippage_bps / Decimal("10000")
                 if entry_px < ask_px * (Decimal("1") - band) or \

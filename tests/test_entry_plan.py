@@ -117,11 +117,20 @@ def test_policy_rejects_invalid_parameters(kwargs):
         _policy(**kwargs)
 
 
-def test_depth_cap_limits_size_to_half_top_of_book():
+def test_depth_cap_limits_size_to_quarter_top_of_book():
     plan = _build(ask_depth_qty="0.1")
     assert plan["depth_capped"] is True
-    assert Decimal(plan["size"]) <= Decimal("0.05")
+    assert Decimal(plan["size"]) == Decimal("0.025")
     assert Decimal(plan["risk_to_stop_quote"]) <= Decimal("10")
+
+
+def test_depth_cap_size_survives_three_quarter_depth_shrink():
+    # Cap is 0.25x scan depth, so the portfolio depth gate
+    # (latest askSz >= planned size) still passes after depth
+    # shrinks by 75% between scan and authorization.
+    plan = _build(ask_depth_qty="0.4")
+    assert Decimal(plan["size"]) == Decimal("0.1")
+    assert Decimal(plan["size"]) <= Decimal("0.4") * Decimal("0.25")
 
 
 def test_depth_cap_rejects_nonpositive_depth():

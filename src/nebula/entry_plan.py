@@ -217,10 +217,12 @@ def build_entry_plan(*, candles: list, signal, entry_price, instrument: SpotInst
         depth = _decimal(ask_depth_qty, "ask depth quantity")
         if depth <= 0:
             raise EntryPlanError("ask depth quantity must be positive")
-        # Use at most half the top-of-book ask depth so the plan can
-        # pass the portfolio depth gate even if depth thins before
-        # authorization; never size up beyond risk/notional caps.
-        depth_cap = depth * Decimal("0.5")
+        # Use at most a quarter of the top-of-book ask depth so the
+        # plan can pass the portfolio depth gate even if depth thins
+        # by up to three quarters before authorization (the half cap
+        # rejected the 2026-12-23 BTC preflight); never size up
+        # beyond risk/notional caps.
+        depth_cap = depth * Decimal("0.25")
         if depth_cap < qty_cap:
             qty_cap = depth_cap
             depth_capped = True
