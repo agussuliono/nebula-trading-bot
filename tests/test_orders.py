@@ -693,3 +693,76 @@ def test_transient_okx_5xx_without_definitive_code_stays_unknown(tmp_path):
     assert manager.state.get_intent("NB123")["status"] == "submission_unknown"
     with manager.state._connect() as db:
         assert db.execute("SELECT COUNT(*) FROM position_lock").fetchone()[0] == 1
+
+
+def test_unfilled_limit_when_ask_rises_rests_without_repricing(tmp_path):
+    # Audit PR #47 round 1: the plan price is now the scan ask with
+    # no +10 bps buffer, so if the ask rises after submission the
+    # limit simply does not fill. The manager must not reprice,
+    # chase, or resubmit: the order rests live at the planned price,
+    # the position slot stays locked, and a duplicate submission
+    # with the same client order id is refused.
+    client = FakeClient(order=[{
+        "ordId": "123",
+        "clOrdId": "NBUNFILLED",
+        "state": "live",
+        "sz": "0.010",
+        "accFillSz": "0",
+        "avgPx": "",
+        "fee": "0",
+        "feeCcy": "USDT",
+    }])
+    manager = setup(tmp_path, client)
+    submit(manager, "NBUNFILLED")
+    assert client.place_calls == 1
+    assert client.last_order["price"] == "50000"
+    result = manager.reconcile("NBUNFILLED")
+    assert result["status"] == "live"
+    assert manager.state.get_order_snapshot(
+        "NBUNFILLED")["cumulative_fill_size"] == "0"
+    assert manager.state.get_position_lock() is not None
+    # Reconciling again still submits nothing new.
+    assert manager.reconcile("NBUNFILLED")["status"] == "live"
+    assert client.place_calls == 1
+    with pytest.raises(OrderManagerError, match="Duplicate"):
+        submit(manager, "NBUNFILLED")
+    assert client.place_calls == 1
+
+
+@pytest.mark.parametrize("error,expected,lock", [
+    # Definitive allowlist: rejected, lock released.
+    (OkxError("OKX API error 51010: account mode", status_code=200,
+              error_code="51010"), "rejected", 0),
+    (OkxError("OKX order rejected 51010: account mode (precheck)",
+              error_code="51010"), "rejected", 0),
+    # Duplicate-request codes: order may exist, reconcile by clOrdId.
+    (OkxError("OKX order rejected 51011: duplicate clOrdId",
+              error_code="51011"), "submission_unknown", 1),
+    (OkxError("OKX order rejected 51016: duplicate request",
+              error_code="51016"), "submission_unknown", 1),
+    # OKX system codes stay ambiguous even on the sCode path.
+    (OkxError("OKX order rejected 50004: system busy",
+              error_code="50004"), "submission_unknown", 1),
+    (OkxError("OKX order rejected 50011: rate limit",
+              error_code="50011"), "submission_unknown", 1),
+    (OkxError("OKX order rejected 50013: system busy",
+              error_code="50013"), "submission_unknown", 1),
+    # Transient HTTP wins over a definitive-looking code.
+    (OkxError("OKX HTTP 503", status_code=503,
+              error_code="51010"), "submission_unknown", 1),
+    (OkxError("OKX HTTP 429", status_code=429,
+              error_code="51010"), "submission_unknown", 1),
+    # Unknown numeric code fails closed.
+    (OkxError("OKX order rejected 59999: unknown",
+              error_code="59999"), "submission_unknown", 1),
+    # Timeout / transport failure: no code at all.
+    (OkxError("request timed out"), "submission_unknown", 1),
+    (OkxError("connection reset by peer"), "submission_unknown", 1),
+])
+def test_submission_error_classification_matrix(tmp_path, error, expected, lock):
+    manager = setup(tmp_path, FakeClient(error=error))
+    with pytest.raises(OkxError):
+        submit(manager)
+    assert manager.state.get_intent("NB123")["status"] == expected
+    with manager.state._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM position_lock").fetchone()[0] == lock
