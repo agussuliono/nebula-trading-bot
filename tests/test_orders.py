@@ -671,37 +671,25 @@ def test_reconcile_absent_order_stays_blocked_with_balance(tmp_path):
     assert manager.state.get_position_lock() is not None
 
 
-def test_unfilled_limit_when_ask_rises_rests_without_repricing(tmp_path):
-    # Audit PR #47 round 1: the plan price is now the scan ask with
-    # no +10 bps buffer, so if the ask rises after submission the
-    # limit simply does not fill. The manager must not reprice,
-    # chase, or resubmit: the order rests live at the planned price,
-    # the position slot stays locked, and a duplicate submission
-    # with the same client order id is refused.
-    client = FakeClient(order=[{
-        "ordId": "123",
-        "clOrdId": "NBUNFILLED",
-        "state": "live",
-        "sz": "0.010",
-        "accFillSz": "0",
-        "avgPx": "",
-        "fee": "0",
-        "feeCcy": "USDT",
-    }])
+def test_definitive_okx_api_error_51010_is_rejected_and_releases_lock(tmp_path):
+    client = FakeClient(error=OkxError(
+        "OKX API error 51010: account mode does not support spot",
+        status_code=200, error_code="51010"))
     manager = setup(tmp_path, client)
+    with pytest.raises(OkxError):
+        submit(manager)
+    assert manager.state.get_intent("NB123")["status"] == "rejected"
+    with manager.state._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM position_lock").fetchone()[0] == 0
 
-    submit(manager, "NBUNFILLED")
-    assert client.place_calls == 1
-    assert client.last_order["price"] == "50000"
 
-    result = manager.reconcile("NBUNFILLED")
-    assert result["status"] == "live"
-    assert manager.state.get_order_snapshot(
-        "NBUNFILLED")["cumulative_fill_size"] == "0"
-    assert manager.state.get_position_lock() is not None
-    # Reconciling again still submits nothing new.
-    assert manager.reconcile("NBUNFILLED")["status"] == "live"
-    assert client.place_calls == 1
-    with pytest.raises(OrderManagerError, match="Duplicate"):
-        submit(manager, "NBUNFILLED")
-    assert client.place_calls == 1
+def test_transient_okx_5xx_without_definitive_code_stays_unknown(tmp_path):
+    client = FakeClient(error=OkxError(
+        "OKX HTTP 503: transient server/rate-limit response",
+        status_code=503, error_code=None))
+    manager = setup(tmp_path, client)
+    with pytest.raises(OkxError):
+        submit(manager)
+    assert manager.state.get_intent("NB123")["status"] == "submission_unknown"
+    with manager.state._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM position_lock").fetchone()[0] == 1

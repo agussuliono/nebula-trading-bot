@@ -18,6 +18,28 @@ class OrderManagerError(RuntimeError):
     pass
 
 
+def _is_definitive_okx_rejection(exc: OkxError) -> bool:
+    """True only when OKX definitively refused the order.
+
+    Covers the adapter's per-order sCode rejection and a top-level API
+    error code (e.g. 51010 account-mode) returned with a non-transient
+    HTTP status. Transport failures, HTTP 429/5xx, and OKX system codes
+    (50000-50099) stay ambiguous: the order may exist, so the intent
+    must remain submission_unknown until reconciled.
+    """
+    if str(exc).startswith("OKX order rejected"):
+        return True
+    code = str(getattr(exc, "error_code", "") or "")
+    if not (code.isascii() and code.isdigit()) or code == "0":
+        return False
+    if 50000 <= int(code) <= 50099:
+        return False
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
+        return False
+    return True
+
+
 class DemoOrderManager:
     """Coordinates durable intent reservation, submission, and reconciliation.
 
@@ -186,9 +208,9 @@ class DemoOrderManager:
                                     {"error_type": type(exc).__name__})
             raise
         except OkxError as exc:
-            message = str(exc)
-            # Only adapter's explicit per-order sCode rejection is definitive.
-            status = "rejected" if message.startswith("OKX order rejected") else "submission_unknown"
+            # Definitive OKX refusal (sCode or top-level API code such as
+            # 51010) is rejected; transport/5xx ambiguity stays unknown.
+            status = "rejected" if _is_definitive_okx_rejection(exc) else "submission_unknown"
             self.state.update_intent(client_order_id, status)
             if side == "buy" and status == "rejected":
                 self.state.release_rejected_entry_lock(client_order_id)

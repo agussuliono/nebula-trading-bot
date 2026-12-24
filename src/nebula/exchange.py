@@ -995,9 +995,11 @@ class OkxDemoClient:
         if precheck and str(precheck[0].get("sCode", "0")) != "0":
             raise OkxError(
                 f"OKX order rejected {precheck[0].get('sCode')}: "
-                f"{precheck[0].get('sMsg', '')} (precheck)")
+                f"{precheck[0].get('sMsg', '')} (precheck)",
+                error_code=str(precheck[0].get('sCode')))
         # No retry here. A timeout can occur after exchange acceptance.
         result = self.request("POST", "/api/v5/trade/order", payload=payload, private=True)
         if result and result[0].get("sCode", "0") != "0":
-            raise OkxError(f"OKX order rejected {result[0].get('sCode')}: {result[0].get('sMsg', '')}")
+            raise OkxError(f"OKX order rejected {result[0].get('sCode')}: {result[0].get('sMsg', '')}",
+                           error_code=str(result[0].get('sCode')))
         return result
