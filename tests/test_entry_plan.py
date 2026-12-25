@@ -143,6 +143,10 @@ def test_depth_cap_below_min_size_fails_closed():
         _build(ask_depth_qty="0.001")
 
 
+
+
+
+
 # --- Audit PR #47 round 1 closure: sizing/SL/TP after removing the
 # +10 bps plan-price buffer, for both strategies. EMA uses the ATR
 # stop mode; bollinger_adx uses the frozen fixed_pct 2%/6% mode

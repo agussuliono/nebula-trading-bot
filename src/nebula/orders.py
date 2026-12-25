@@ -18,6 +18,38 @@ class OrderManagerError(RuntimeError):
     pass
 
 
+# OKX codes proven to be definitive refusals where no order was created:
+# 51010 account mode does not support spot (2026-12-25 Lengan C cycle,
+# reconciled absent); 50123 API-key instrument restriction (M05-09 key
+# behaviour test, 19/19 rejected, no order IDs). Any other code stays
+# submission_unknown (fail-closed) until proven definitive.
+_DEFINITIVE_OKX_CODES = frozenset({"51010", "50123"})
+
+# Codes that may mean the order actually exists and must reconcile by
+# clOrdId: 51011 duplicate clOrdId, 51016 duplicate order request.
+_AMBIGUOUS_OKX_CODES = frozenset({"51011", "51016"})
+
+
+def _is_definitive_okx_rejection(exc: OkxError) -> bool:
+    """True only when OKX definitively refused the order.
+
+    Transient evidence wins first: HTTP 429/5xx and OKX system codes
+    50000-50099 stay ambiguous even on the per-order sCode path, as do
+    duplicate-request codes 51011/51016 (the order may exist). Only a
+    known definitive code (allowlist) is rejected; unknown codes fail
+    closed as submission_unknown until reconciled.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
+        return False
+    code = str(getattr(exc, "error_code", "") or "")
+    if code.isascii() and code.isdigit() and 50000 <= int(code) <= 50099:
+        return False
+    if code in _AMBIGUOUS_OKX_CODES:
+        return False
+    return code in _DEFINITIVE_OKX_CODES
+
+
 class DemoOrderManager:
     """Coordinates durable intent reservation, submission, and reconciliation.
 
@@ -186,9 +218,9 @@ class DemoOrderManager:
                                     {"error_type": type(exc).__name__})
             raise
         except OkxError as exc:
-            message = str(exc)
-            # Only adapter's explicit per-order sCode rejection is definitive.
-            status = "rejected" if message.startswith("OKX order rejected") else "submission_unknown"
+            # Definitive OKX refusal (sCode or top-level API code such as
+            # 51010) is rejected; transport/5xx ambiguity stays unknown.
+            status = "rejected" if _is_definitive_okx_rejection(exc) else "submission_unknown"
             self.state.update_intent(client_order_id, status)
             if side == "buy" and status == "rejected":
                 self.state.release_rejected_entry_lock(client_order_id)
