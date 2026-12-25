@@ -124,6 +124,15 @@ def test_depth_cap_limits_size_to_quarter_top_of_book():
     assert Decimal(plan["risk_to_stop_quote"]) <= Decimal("10")
 
 
+def test_depth_cap_size_survives_three_quarter_depth_shrink():
+    # Cap is 0.25x scan depth, so the portfolio depth gate
+    # (latest askSz >= planned size) still passes after depth
+    # shrinks by 75% between scan and authorization.
+    plan = _build(ask_depth_qty="0.4")
+    assert Decimal(plan["size"]) == Decimal("0.1")
+    assert Decimal(plan["size"]) <= Decimal("0.4") * Decimal("0.25")
+
+
 def test_depth_cap_rejects_nonpositive_depth():
     with pytest.raises(EntryPlanError):
         _build(ask_depth_qty="0")
@@ -134,13 +143,6 @@ def test_depth_cap_below_min_size_fails_closed():
         _build(ask_depth_qty="0.001")
 
 
-def test_depth_cap_size_survives_three_quarter_depth_shrink():
-    # Cap is 0.25x scan depth, so the portfolio depth gate
-    # (latest askSz >= planned size) still passes after depth
-    # shrinks by 75% between scan and authorization.
-    plan = _build(ask_depth_qty="0.4")
-    assert Decimal(plan["size"]) == Decimal("0.1")
-    assert Decimal(plan["size"]) <= Decimal("0.4") * Decimal("0.25")
 
 
 
