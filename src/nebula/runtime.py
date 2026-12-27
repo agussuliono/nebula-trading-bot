@@ -43,12 +43,12 @@ class RuntimePolicy:
     max_volatility_pct: float = 5.0
     min_listing_age_days: int = 30
     min_data_points: int = 51
-    fast_ema: int = 20
+    fast_ema: int = 10
     slow_ema: int = 50
     # Lengan C (Demo preregistration 2026-12-08): "bollinger_adx"
     # selects the Bollinger(30, 2.5) + ADX(14)>25 + +DI>-DI entry
     # signal. Default stays "ema": every existing caller, test, and
-    # stored trace keeps the EMA 20/50 behaviour. The signal functions
+    # stored trace keeps the EMA 10/50 behaviour (prospective winner 2026-12-27; baseline 20/50 failed). The signal functions
     # are timeframe-agnostic; the frozen scope is enforced in
     # __post_init__ (audit C-04 + reaudit-3): bollinger_adx on any
     # other bar, or with non-frozen indicator parameters, is

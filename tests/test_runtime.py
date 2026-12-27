@@ -244,3 +244,12 @@ def test_candidate_plan_price_is_scan_ask_without_slippage_buffer(monkeypatch, t
     assert Decimal(plan["entry_price"]) == Decimal("100")
     assert plan["slippage_bps_assumption"] == "10"
     assert result["order_submission_attempts"] == 0
+
+
+def test_default_ema_parameters_are_10_50_prospective_winner():
+    policy = RuntimePolicy()
+    assert (policy.fast_ema, policy.slow_ema) == (10, 50)
+    assert policy.strategy == "ema"
+    # Lengan C frozen parameters untouched
+    assert (policy.bb_period, policy.bb_std_mult, policy.adx_period,
+            policy.adx_threshold) == (30, 2.5, 14, 25.0)

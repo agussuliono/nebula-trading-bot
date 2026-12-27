@@ -76,7 +76,7 @@ def closed_candles(raw_candles: list[list[str]]) -> list[list[str]]:
     return [row for row in reversed(validated) if row[8] == "1"]
 
 
-def trend_signal_detail(candles: list[list[str]], fast: int = 20, slow: int = 50) -> SignalDetail:
+def trend_signal_detail(candles: list[list[str]], fast: int = 10, slow: int = 50) -> SignalDetail:
     """Trend signal with the EMA values behind it (M-01 decision trace)."""
     if (isinstance(fast, bool) or isinstance(slow, bool)
             or not isinstance(fast, int) or not isinstance(slow, int)
@@ -100,7 +100,7 @@ def trend_signal_detail(candles: list[list[str]], fast: int = 20, slow: int = 50
                         len(rows))
 
 
-def trend_signal(candles: list[list[str]], fast: int = 20, slow: int = 50) -> Signal:
+def trend_signal(candles: list[list[str]], fast: int = 10, slow: int = 50) -> Signal:
     detail = trend_signal_detail(candles, fast, slow)
     return Signal(detail.action, detail.reason, detail.candle_ts)
 

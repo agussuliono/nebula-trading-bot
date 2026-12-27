@@ -133,7 +133,7 @@ class BacktestConfig:
     take_profit_pct: float = 0.04
     fee_bps: float = 10.0
     slippage_bps: float = 10.0
-    fast_ema: int = 20
+    fast_ema: int = 10
     slow_ema: int = 50
     max_drawdown_halt_pct: float = 0.20
     max_daily_loss_pct: float = 0.03
