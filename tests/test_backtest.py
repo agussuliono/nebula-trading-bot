@@ -69,6 +69,17 @@ def test_stop_has_priority_when_stop_and_target_hit_same_bar():
     assert any(t["exit_reason"] == "stop_loss_same_bar_priority" for t in result["trades"])
 
 
+def test_default_backtest_config_matches_runtime_ema_10_50():
+    assert (BacktestConfig().fast_ema, BacktestConfig().slow_ema) == (10, 50)
+    assert (Backtester().config.fast_ema, Backtester().config.slow_ema) == (10, 50)
+
+
+def test_walk_forward_default_config_matches_runtime_ema_10_50():
+    default = walk_forward(series(300), folds=3)
+    explicit = walk_forward(series(300), config=BacktestConfig(fast_ema=10, slow_ema=50), folds=3)
+    assert default == explicit
+
+
 def test_walk_forward_uses_chronological_out_of_sample_folds():
     result = walk_forward(series(300), config=config(), folds=3)
     assert result["fold_count"] == 3
