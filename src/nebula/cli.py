@@ -164,7 +164,7 @@ def main():
     parser.add_argument("--bar", default="1H")
     parser.add_argument("--strategy", default="ema",
                         choices=["ema", "bollinger_adx"],
-                        help="Signal strategy: ema (EMA 20/50, default) or "
+                        help="Signal strategy: ema (EMA 10/50, default) or "
                              "bollinger_adx (Lengan C: Bollinger 30, 2.5 + "
                              "ADX 14 > 25; use with --bar 4H for the frozen "
                              "Demo rule)")
@@ -188,7 +188,7 @@ def main():
     parser.add_argument("--slippage-bps", type=float, default=10.0)
     parser.add_argument("--daily-loss-pct", type=float, default=0.03)
     parser.add_argument("--max-drawdown-halt-pct", type=float, default=0.20)
-    parser.add_argument("--fast-ema", type=int, default=20)
+    parser.add_argument("--fast-ema", type=int, default=10)
     parser.add_argument("--slow-ema", type=int, default=50)
     parser.add_argument("--plan-risk-quote", type=float,
                         help="Explicit quote-currency risk budget for read-only candidate plans")
